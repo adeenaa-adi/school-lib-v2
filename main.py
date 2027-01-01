@@ -89,6 +89,8 @@ if __name__ == "__main__":
 
     app = QApplication(sys.argv)
     app.setApplicationName(config.APP_NAME)
+    if hasattr(app.styleHints(), "setColorScheme"):
+        app.styleHints().setColorScheme(Qt.ColorScheme.Light)
 
     try:
         database.initialize_database()

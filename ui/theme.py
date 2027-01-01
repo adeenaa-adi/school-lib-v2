@@ -48,8 +48,11 @@ def global_stylesheet() -> str:
         font-size: 13px;
         color: {c['text_primary']};
     }}
-    QMainWindow, #contentArea {{
+    QMainWindow, QDialog, #contentArea {{
         background: {c['background']};
+    }}
+    QLabel {{
+        background: transparent;
     }}
 
     /* Sidebar */
@@ -108,17 +111,37 @@ def global_stylesheet() -> str:
     #cardValue {{ font-size: 26px; font-weight: 700; }}
 
     /* Inputs */
-    QLineEdit, QComboBox, QDateEdit, QTextEdit, QSpinBox {{
+    QLineEdit, QComboBox, QDateEdit, QTextEdit, QSpinBox, QDoubleSpinBox {{
         background: {c['surface']};
+        color: {c['text_primary']};
         border: 1px solid {c['border']};
         border-radius: 8px;
         padding: 7px 10px;
         min-height: 20px;
     }}
-    QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QTextEdit:focus, QSpinBox:focus {{
+    QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
         border: 1px solid {c['primary']};
     }}
     QComboBox::drop-down {{ border: none; width: 22px; }}
+    QComboBox QAbstractItemView {{
+        background: {c['surface']};
+        color: {c['text_primary']};
+        border: 1px solid {c['border']};
+        selection-background-color: #DBEAFE;
+        selection-color: {c['text_primary']};
+        outline: none;
+    }}
+    QCheckBox {{
+        color: {c['text_primary']};
+        background: transparent;
+        spacing: 6px;
+    }}
+    QToolTip {{
+        background: {c['surface']};
+        color: {c['text_primary']};
+        border: 1px solid {c['border']};
+        padding: 4px 8px;
+    }}
     QLabel#fieldLabel {{ color: {c['text_primary']}; font-weight: 600; font-size: 12px; }}
     QLabel#errorLabel {{ color: {c['danger']}; font-size: 12px; }}
     QLabel#hintLabel {{ color: {c['text_secondary']}; font-size: 12px; }}
@@ -287,16 +310,16 @@ class LogoLabel(QLabel):
         self.hide()
 
 # ---------------------------------------------------------------------------
-# Styled message boxes (visible on dark backgrounds)
+# Styled message boxes (light theme matching the rest of the application)
 # ---------------------------------------------------------------------------
 def _style_message_box(box: QMessageBox) -> None:
-    """Apply dark-theme styling so all text is clearly readable."""
+    """Apply light-theme styling so all text is clearly readable."""
     box.setStyleSheet("""
         QMessageBox {
-            background-color: #1F1F1F;
+            background-color: #FFFFFF;
         }
         QMessageBox QLabel {
-            color: #FFFFFF;
+            color: #111827;
             background-color: transparent;
             font-size: 14px;
         }
@@ -306,7 +329,7 @@ def _style_message_box(box: QMessageBox) -> None:
             padding: 6px 14px;
             border-radius: 6px;
             border: 1px solid #D1D5DB;
-            background-color: #FFFFFF;
+            background-color: #F9FAFB;
             color: #111827;
             font-weight: 600;
         }
@@ -317,12 +340,12 @@ def _style_message_box(box: QMessageBox) -> None:
             background-color: #E5E7EB;
         }
         QMessageBox QCheckBox {
-            color: #FFFFFF;
+            color: #111827;
         }
         QMessageBox QTextEdit {
-            background-color: #2B2B2B;
-            color: #FFFFFF;
-            border: 1px solid #4B5563;
+            background-color: #F8FAFC;
+            color: #111827;
+            border: 1px solid #E5E7EB;
         }
     """)
 
