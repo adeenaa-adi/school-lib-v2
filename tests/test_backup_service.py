@@ -243,3 +243,58 @@ class TestLastBackupDisplay:
     def test_last_backup_display_no_backups(self, fresh_db):
         display = backup_service.last_backup_display()
         assert "No backup" in display
+
+
+# ---------------------------------------------------------------------------
+# Auto-backup on exit + retention tests
+# ---------------------------------------------------------------------------
+
+class TestAutoBackupOnExit:
+    def test_auto_backup_creates_daily_file(self, fresh_db, sample_book):
+        from app import utils
+        backup_service.set_backup_folder(None)
+        utils.set_setting("auto_backup_on_exit", "1")
+        path = backup_service.auto_backup_on_exit()
+        assert path is not None
+        assert os.path.isfile(path)
+        assert f"auto_backup_{utils.today_str()}.db" == os.path.basename(path)
+        assert "auto_on_exit" in path
+
+    def test_auto_backup_same_day_overwrites_single_file(self, fresh_db, sample_book):
+        from app import utils
+        from services.book_service import add_book
+        backup_service.set_backup_folder(None)
+        utils.set_setting("auto_backup_on_exit", "1")
+        first = backup_service.auto_backup_on_exit()
+        add_book({"title": "Added Later", "total_quantity": 2})
+        second = backup_service.auto_backup_on_exit()
+        assert first == second
+        auto_dir = os.path.dirname(second)
+        assert len([f for f in os.listdir(auto_dir) if f.endswith(".db")]) == 1
+        conn = sqlite3.connect(second)
+        count = conn.execute("SELECT COUNT(*) FROM books").fetchone()[0]
+        conn.close()
+        assert count == 2
+
+    def test_auto_backup_disabled_returns_none(self, fresh_db):
+        from app import utils
+        utils.set_setting("auto_backup_on_exit", "0")
+        assert backup_service.auto_backup_on_exit() is None
+
+    def test_auto_backup_retention_prunes_oldest_only(self, fresh_db, sample_book):
+        from app import utils
+        backup_service.set_backup_folder(None)
+        utils.set_setting("auto_backup_on_exit", "1")
+        utils.set_setting("backup_retention_count", "2")
+        manual = backup_service.backup_database()
+        auto_dir = os.path.join(config.DATA_DIR, "backups", "auto_on_exit")
+        os.makedirs(auto_dir, exist_ok=True)
+        for day in ("2025-01-01", "2025-01-02", "2025-01-03"):
+            with open(os.path.join(auto_dir, f"auto_backup_{day}.db"), "wb") as f:
+                f.write(b"old")
+        latest = backup_service.auto_backup_on_exit()
+        remaining = sorted(os.listdir(auto_dir))
+        assert len(remaining) == 2
+        assert os.path.basename(latest) in remaining
+        assert "auto_backup_2025-01-03.db" in remaining
+        assert os.path.isfile(manual)

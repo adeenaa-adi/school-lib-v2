@@ -81,6 +81,8 @@ DEFAULT_SETTINGS = {
     "default_due_days": "7",
     "backup_path": "backups",
     "export_path": "exports",
+    "auto_backup_on_exit": "1",
+    "backup_retention_count": "14",
 }
 
 # ---------------------------------------------------------------------------

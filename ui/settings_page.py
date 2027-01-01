@@ -4,6 +4,7 @@ import logging
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -82,6 +83,11 @@ class SettingsPage(QWidget):
         self.export_browse.setFixedWidth(80)
         self.export_browse.clicked.connect(lambda: self._browse_folder("export_path_input"))
 
+        self.auto_backup_checkbox = QCheckBox("Auto-backup database on exit (daily)")
+        self.retention_input = QSpinBox()
+        self.retention_input.setRange(1, 365)
+        self.retention_input.setSuffix(" days")
+
         form.addRow("School Name", self.school_input)
         form.addRow("Library Name", self.library_input)
         form.addRow("Default Due Days", self.due_input)
@@ -94,6 +100,8 @@ class SettingsPage(QWidget):
         export_row.addWidget(self.export_path_input, 1)
         export_row.addWidget(self.export_browse)
         form.addRow("Export Folder", export_row)
+        form.addRow("Exit Backup", self.auto_backup_checkbox)
+        form.addRow("Keep Auto-Backups", self.retention_input)
 
         v.addLayout(form)
 
@@ -151,15 +159,27 @@ class SettingsPage(QWidget):
         self.due_input.setValue(int(settings.get("default_due_days", 7)))
         self.backup_path_input.setText(settings.get("backup_path", ""))
         self.export_path_input.setText(settings.get("export_path", ""))
+        self.auto_backup_checkbox.setChecked(
+            str(settings.get("auto_backup_on_exit", "1")) != "0"
+        )
+        try:
+            retention = int(settings.get("backup_retention_count", 14) or 14)
+        except (ValueError, TypeError):
+            retention = 14
+        self.retention_input.setValue(max(1, min(365, retention)))
         self.backup_info.setText(backup_service.last_backup_display())
 
     def _save_settings(self):
+        auto_backup_val = "1" if self.auto_backup_checkbox.isChecked() else "0"
+        retention_val = str(self.retention_input.value())
         try:
             utils.set_setting("school_name", self.school_input.text().strip())
             utils.set_setting("library_name", self.library_input.text().strip())
             utils.set_setting("default_due_days", self.due_input.value())
             utils.set_setting("backup_path", self.backup_path_input.text().strip())
             utils.set_setting("export_path", self.export_path_input.text().strip())
+            utils.set_setting("auto_backup_on_exit", auto_backup_val)
+            utils.set_setting("backup_retention_count", retention_val)
         except database.DatabaseError as exc:
             theme.show_error(self, f"Unable to save settings: {exc}")
             return
@@ -169,6 +189,8 @@ class SettingsPage(QWidget):
             "default_due_days": str(self.due_input.value()),
             "backup_path": self.backup_path_input.text().strip(),
             "export_path": self.export_path_input.text().strip(),
+            "auto_backup_on_exit": auto_backup_val,
+            "backup_retention_count": retention_val,
         }
         self.settings_updated.emit(updated)
         theme.show_success(self, "Settings saved and applied successfully.")

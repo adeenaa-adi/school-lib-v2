@@ -5,6 +5,7 @@ import logging
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import config, utils
-from services import ServiceError, excel_service, student_service
+from services import ServiceError, backup_service, excel_service, student_service
 from ui import theme
 from ui.table_helpers import ActionButtonsDelegate, BadgeDelegate, DictTableModel
 from ui.workers import run_worker
@@ -186,6 +187,187 @@ class StudentHistoryDialog(QDialog):
         layout.addLayout(row)
 
 
+class YearEndPromotionDialog(QDialog):
+    """Bulk year-end class promotion and graduation dialog."""
+
+    _ACTIONS = [
+        ("promote", "Promote"),
+        ("graduate", "Graduate (Deactivate)"),
+        ("skip", "Skip"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Year-End Class Promotion")
+        self.setMinimumSize(720, 480)
+        self._row_controls = []
+        self._classes = student_service.get_class_summary()
+        self._build_ui()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+
+        title = QLabel("Year-End Class Promotion / Rollover")
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+
+        hint = QLabel(
+            "Review each class mapping below. All changes apply atomically "
+            "(no double-promotion) after creating an automatic safety backup."
+        )
+        hint.setObjectName("hintLabel")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels([
+            "Current Class", "Active", "Pending Books", "Action", "Target Class"
+        ])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionMode(QTableWidget.NoSelection)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Fixed)
+        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        self.table.setColumnWidth(3, 190)
+
+        action_to_idx = {key: idx for idx, (key, _) in enumerate(self._ACTIONS)}
+        for info in self._classes:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            self.table.setRowHeight(r, 44)
+            self.table.setItem(r, 0, QTableWidgetItem(info["class_name"]))
+            active_item = QTableWidgetItem(str(info["active_count"]))
+            active_item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(r, 1, active_item)
+            pending_item = QTableWidgetItem(str(info["pending_students"]))
+            pending_item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(r, 2, pending_item)
+
+            combo = QComboBox()
+            for _, label in self._ACTIONS:
+                combo.addItem(label)
+            combo.setCurrentIndex(action_to_idx.get(info["suggested_action"], 2))
+
+            target = QLineEdit(info["suggested_next"])
+            target.setPlaceholderText("New class name")
+            target.setEnabled(info["suggested_action"] == "promote")
+            combo.currentIndexChanged.connect(
+                lambda idx, edit=target: edit.setEnabled(idx == 0)
+            )
+            self.table.setCellWidget(r, 3, combo)
+            self.table.setCellWidget(r, 4, target)
+            self._row_controls.append((info, combo, target))
+
+        layout.addWidget(self.table, 1)
+
+        self.allow_pending_cb = QCheckBox(
+            "Allow graduating students who still have unreturned books"
+        )
+        layout.addWidget(self.allow_pending_cb)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("errorLabel")
+        self.error_label.setWordWrap(True)
+        layout.addWidget(self.error_label)
+
+        if not self._classes:
+            self.error_label.setText("No active students with a class assigned.")
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = theme.make_button("Cancel", "secondary")
+        cancel.clicked.connect(self.reject)
+        self.run_btn = theme.make_button("Run Promotion", "primary")
+        self.run_btn.setEnabled(bool(self._classes))
+        self.run_btn.clicked.connect(self._run_promotion)
+        buttons.addWidget(cancel)
+        buttons.addWidget(self.run_btn)
+        layout.addLayout(buttons)
+
+    def _run_promotion(self):
+        self.error_label.setText("")
+        mappings = []
+        promote_est = 0
+        grad_est = 0
+        for info, combo, target in self._row_controls:
+            action_key = self._ACTIONS[combo.currentIndex()][0]
+            to_class = target.text().strip()
+            if action_key == "promote" and not to_class:
+                self.error_label.setText(
+                    f"Please enter a target class for '{info['class_name']}'."
+                )
+                target.setFocus()
+                return
+            if action_key == "promote" and to_class != info["class_name"]:
+                promote_est += info["active_count"]
+            elif action_key == "graduate":
+                grad_est += info["active_count"]
+            mappings.append({
+                "from_class": info["class_name"],
+                "action": action_key,
+                "to_class": to_class,
+            })
+
+        if not promote_est and not grad_est:
+            self.error_label.setText("No class changes selected.")
+            return
+
+        if not theme.confirm(
+            self,
+            f"This will promote up to {promote_est} student(s) and graduate "
+            f"(deactivate) up to {grad_est} student(s).\n\n"
+            "A safety backup will be created automatically first. Continue?",
+            title="Confirm Year-End Promotion",
+            ok_text="Run Promotion",
+        ):
+            return
+
+        safety_path = None
+        try:
+            safety_path = backup_service.create_safety_backup("auto_before_promotion")
+        except ServiceError as exc:
+            self.error_label.setText(f"Could not create safety backup: {exc}")
+            return
+
+        try:
+            result = student_service.promote_classes(
+                mappings,
+                allow_pending_graduation=self.allow_pending_cb.isChecked(),
+            )
+        except ServiceError as exc:
+            self.error_label.setText(str(exc))
+            return
+
+        lines = [
+            "Year-end promotion complete.",
+            "",
+            f"Promoted: {result['promoted']}",
+            f"Graduated (deactivated): {result['graduated']}",
+        ]
+        if result["blocked_graduation"]:
+            lines.append(
+                f"Kept active (unreturned books): {result['blocked_graduation']}"
+            )
+            for st in result["blocked_students"][:15]:
+                lines.append(
+                    f"  - {st['student_code']} {st['name']} (Class {st['class_name']})"
+                )
+            if len(result["blocked_students"]) > 15:
+                lines.append(
+                    f"  ...and {len(result['blocked_students']) - 15} more."
+                )
+        if safety_path:
+            lines.extend(["", f"Safety backup saved at:\n{safety_path}"])
+        theme.show_info(self, "\n".join(lines), "Promotion Summary")
+        self.accept()
+
+
 class StudentsPage(QWidget):
     """Student Management screen."""
 
@@ -215,9 +397,12 @@ class StudentsPage(QWidget):
         import_btn.clicked.connect(self._import_excel)
         export_btn = theme.make_button("Export to Excel", "success")
         export_btn.clicked.connect(self._export_excel)
+        promote_btn = theme.make_button("Year-End Promotion", "secondary")
+        promote_btn.clicked.connect(self._year_end_promotion)
         actions.addWidget(add_btn)
         actions.addWidget(import_btn)
         actions.addWidget(export_btn)
+        actions.addWidget(promote_btn)
         actions.addStretch()
         layout.addLayout(actions)
 
@@ -333,6 +518,15 @@ class StudentsPage(QWidget):
             self._delete_student(student)
 
     # -- Actions -----------------------------------------------------------
+    def _year_end_promotion(self):
+        try:
+            dialog = YearEndPromotionDialog(self)
+        except ServiceError as exc:
+            theme.show_error(self, str(exc))
+            return
+        if dialog.exec() == QDialog.Accepted:
+            self.main_window.refresh_all()
+
     def _add_student(self):
         dialog = StudentFormDialog(self)
         if dialog.exec() == QDialog.Accepted:

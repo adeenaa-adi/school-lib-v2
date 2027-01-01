@@ -1,6 +1,7 @@
 """Student business logic: add, edit, deactivate, search, issue history."""
 
 import logging
+import re
 import time
 
 from app import config, database, utils, validators
@@ -321,6 +322,194 @@ def import_students_batch(students: list[dict]) -> dict:
         "skipped": skipped,
         "errors": errors,
         "error_details": error_details,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Year-end class promotion / rollover
+# ---------------------------------------------------------------------------
+
+_PRESCHOOL_NEXT = {
+    "nursery": ("promote", "LKG"),
+    "lkg": ("promote", "UKG"),
+    "ukg": ("promote", "1"),
+    "kg": ("promote", "1"),
+}
+
+_PRESCHOOL_ORDER = {
+    "nursery": -4,
+    "lkg": -3,
+    "ukg": -2,
+    "kg": -1,
+}
+
+_CLASS_NUM_RE = re.compile(r"^(?:(class|grade|std\.?)\s*)?(\d+)$", re.IGNORECASE)
+
+
+def suggest_next_class(class_name: str) -> tuple[str, str]:
+    """Suggest ``(action, to_class)`` for a given class label.
+
+    ``action`` is one of ``promote``, ``graduate``, or ``skip``.
+    """
+    cleaned = (class_name or "").strip()
+    if not cleaned:
+        return ("skip", "")
+    lower = cleaned.lower()
+    if lower in _PRESCHOOL_NEXT:
+        return _PRESCHOOL_NEXT[lower]
+    match = _CLASS_NUM_RE.match(cleaned)
+    if match:
+        prefix = match.group(1) or ""
+        num = int(match.group(2))
+        if num >= 12:
+            return ("graduate", "")
+        if num >= 1:
+            sep = " " if prefix else ""
+            return ("promote", f"{prefix}{sep}{num + 1}")
+    return ("skip", "")
+
+
+def _class_sort_key(class_name: str):
+    cleaned = (class_name or "").strip()
+    lower = cleaned.lower()
+    if lower in _PRESCHOOL_ORDER:
+        return (0, _PRESCHOOL_ORDER[lower], lower)
+    match = _CLASS_NUM_RE.match(cleaned)
+    if match:
+        return (1, int(match.group(2)), lower)
+    return (2, 0, lower)
+
+
+def get_class_summary() -> list[dict]:
+    """Return active student counts and pending-return counts per class."""
+    query = (
+        "SELECT s.class_name, "
+        "COUNT(DISTINCT s.id) AS active_count, "
+        "COUNT(DISTINCT CASE WHEN bi.status = 'ISSUED' THEN s.id END) AS pending_students "
+        "FROM students s "
+        "LEFT JOIN book_issues bi ON bi.student_id = s.id AND bi.status = 'ISSUED' "
+        "WHERE s.status = 'ACTIVE' AND s.class_name IS NOT NULL AND TRIM(s.class_name) != '' "
+        "GROUP BY s.class_name"
+    )
+    try:
+        rows = database.fetch_all(query)
+    except database.DatabaseError as exc:
+        raise ServiceError("Unable to load class summary.") from exc
+
+    items = []
+    for row in rows:
+        cname = row["class_name"]
+        action, next_cls = suggest_next_class(cname)
+        items.append({
+            "class_name": cname,
+            "active_count": int(row["active_count"]),
+            "pending_students": int(row["pending_students"]),
+            "suggested_action": action,
+            "suggested_next": next_cls,
+        })
+    items.sort(key=lambda item: _class_sort_key(item["class_name"]))
+    return items
+
+
+def promote_classes(mappings: list[dict], allow_pending_graduation: bool = False) -> dict:
+    """Atomically promote or graduate active students according to ``mappings``.
+
+    Snapshots student IDs before applying any UPDATE so sequential promotions
+    (e.g. Class 1 -> 2 and Class 2 -> 3) never double-promote a student.
+    """
+    actionable = []
+    for item in mappings or []:
+        from_class = (item.get("from_class") or "").strip()
+        action = (item.get("action") or "skip").strip().lower()
+        to_class = (item.get("to_class") or "").strip()
+        if not from_class or action == "skip":
+            continue
+        if action == "promote":
+            if not to_class:
+                raise ServiceError(f"Please enter a target class for '{from_class}'.")
+            if to_class == from_class:
+                continue
+        elif action != "graduate":
+            raise ServiceError(f"Invalid promotion action: {action}")
+        actionable.append({
+            "from_class": from_class,
+            "action": action,
+            "to_class": to_class,
+        })
+
+    if not actionable:
+        raise ServiceError("No class changes selected.")
+
+    now = utils.now_timestamp()
+    promoted = 0
+    graduated = 0
+    blocked_students = []
+
+    try:
+        with database.transaction() as conn:
+            # 1) Snapshot student IDs for every class BEFORE any updates.
+            snapshots = []
+            for m in actionable:
+                rows = conn.execute(
+                    "SELECT id FROM students WHERE status = 'ACTIVE' AND class_name = ?",
+                    (m["from_class"],),
+                ).fetchall()
+                ids = [r[0] for r in rows]
+                if ids:
+                    snapshots.append((m, ids))
+
+            # 2) Identify students with pending books on graduate mappings.
+            for m, ids in snapshots:
+                if m["action"] == "promote":
+                    for i in range(0, len(ids), 500):
+                        chunk = ids[i:i + 500]
+                        ph = ",".join("?" * len(chunk))
+                        conn.execute(
+                            f"UPDATE students SET class_name = ?, updated_at = ? "
+                            f"WHERE id IN ({ph})",
+                            (m["to_class"], now, *chunk),
+                        )
+                    promoted += len(ids)
+                else:
+                    pending_ids = set()
+                    if not allow_pending_graduation:
+                        for i in range(0, len(ids), 500):
+                            chunk = ids[i:i + 500]
+                            ph = ",".join("?" * len(chunk))
+                            prows = conn.execute(
+                                f"SELECT DISTINCT s.id, s.student_code, s.name, s.class_name "
+                                f"FROM students s JOIN book_issues bi ON bi.student_id = s.id "
+                                f"WHERE bi.status = 'ISSUED' AND s.id IN ({ph}) "
+                                f"ORDER BY s.name ASC",
+                                tuple(chunk),
+                            ).fetchall()
+                            for pr in prows:
+                                pending_ids.add(pr["id"])
+                                blocked_students.append(dict(pr))
+                    to_graduate = [sid for sid in ids if sid not in pending_ids]
+                    for i in range(0, len(to_graduate), 500):
+                        chunk = to_graduate[i:i + 500]
+                        ph = ",".join("?" * len(chunk))
+                        conn.execute(
+                            f"UPDATE students SET status = ?, updated_at = ? "
+                            f"WHERE id IN ({ph})",
+                            (config.STATUS_INACTIVE, now, *chunk),
+                        )
+                    graduated += len(to_graduate)
+    except database.DatabaseError as exc:
+        raise ServiceError("Unable to complete year-end promotion.") from exc
+
+    utils.log_activity(
+        "YEAR_END_PROMOTION",
+        f"Promoted {promoted}, graduated {graduated}, "
+        f"blocked {len(blocked_students)} student(s) across {len(actionable)} class(es)",
+    )
+    return {
+        "promoted": promoted,
+        "graduated": graduated,
+        "blocked_graduation": len(blocked_students),
+        "blocked_students": blocked_students,
+        "classes_processed": len(actionable),
     }
 
 

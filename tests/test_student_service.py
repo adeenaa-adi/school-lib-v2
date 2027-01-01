@@ -211,3 +211,83 @@ class TestStudentService:
         conn = database.get_connection()
         conn.execute("INSERT INTO students_fts(students_fts) VALUES('integrity-check')")
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Year-end class promotion / rollover tests
+# ---------------------------------------------------------------------------
+
+class TestYearEndPromotion:
+    def test_suggest_next_class(self):
+        assert student_service.suggest_next_class("Nursery") == ("promote", "LKG")
+        assert student_service.suggest_next_class("LKG") == ("promote", "UKG")
+        assert student_service.suggest_next_class("UKG") == ("promote", "1")
+        assert student_service.suggest_next_class("1") == ("promote", "2")
+        assert student_service.suggest_next_class("11") == ("promote", "12")
+        assert student_service.suggest_next_class("12") == ("graduate", "")
+        assert student_service.suggest_next_class("Class 5") == ("promote", "Class 6")
+        assert student_service.suggest_next_class("Class 12") == ("graduate", "")
+        assert student_service.suggest_next_class("Alumni") == ("skip", "")
+
+    def test_get_class_summary_counts_and_order(self, fresh_db, sample_book):
+        from services.issue_service import issue_book
+
+        student_service.add_student({"student_code": "N1", "name": "N", "class_name": "Nursery"})
+        s10 = student_service.add_student({"student_code": "C10", "name": "Ten", "class_name": "10"})
+        student_service.add_student({"student_code": "C2", "name": "Two", "class_name": "2"})
+        issue_book(s10, sample_book["id"], "2026-07-01", "2026-07-08")
+
+        summary = student_service.get_class_summary()
+        assert [c["class_name"] for c in summary] == ["Nursery", "2", "10"]
+        assert summary[2]["active_count"] == 1
+        assert summary[2]["pending_students"] == 1
+        assert summary[2]["suggested_action"] == "promote"
+        assert summary[2]["suggested_next"] == "11"
+
+    def test_promote_classes_no_double_promotion(self, fresh_db):
+        s1 = student_service.add_student({"student_code": "P1", "name": "One", "class_name": "1"})
+        s2 = student_service.add_student({"student_code": "P2", "name": "Two", "class_name": "2"})
+        s3 = student_service.add_student({"student_code": "P3", "name": "Three", "class_name": "3"})
+
+        result = student_service.promote_classes([
+            {"from_class": "1", "action": "promote", "to_class": "2"},
+            {"from_class": "2", "action": "promote", "to_class": "3"},
+            {"from_class": "3", "action": "graduate", "to_class": ""},
+        ])
+        assert result["promoted"] == 2
+        assert result["graduated"] == 1
+        assert student_service.get_student(s1)["class_name"] == "2"
+        assert student_service.get_student(s2)["class_name"] == "3"
+        assert student_service.get_student(s3)["status"] == config.STATUS_INACTIVE
+
+    def test_promote_classes_blocks_pending_graduation_by_default(self, fresh_db, sample_book):
+        from app import database
+        from services.issue_service import issue_book
+        from services.report_service import dashboard_summary
+
+        s_clear = student_service.add_student({"student_code": "G1", "name": "Cleared", "class_name": "12"})
+        s_hold = student_service.add_student({"student_code": "G2", "name": "Holding", "class_name": "12"})
+        issue_book(s_hold, sample_book["id"], "2026-07-01", "2026-07-08")
+
+        result = student_service.promote_classes([
+            {"from_class": "12", "action": "graduate", "to_class": ""},
+        ])
+        assert result["graduated"] == 1
+        assert result["blocked_graduation"] == 1
+        assert result["blocked_students"][0]["student_code"] == "G2"
+        assert student_service.get_student(s_clear)["status"] == config.STATUS_INACTIVE
+        assert student_service.get_student(s_hold)["status"] == config.STATUS_ACTIVE
+        assert dashboard_summary()["total_students"] == 1
+
+        # Allowing pending graduation deactivates the remaining student.
+        result2 = student_service.promote_classes(
+            [{"from_class": "12", "action": "graduate", "to_class": ""}],
+            allow_pending_graduation=True,
+        )
+        assert result2["graduated"] == 1
+        assert student_service.get_student(s_hold)["status"] == config.STATUS_INACTIVE
+        assert dashboard_summary()["total_students"] == 0
+
+        conn = database.get_connection()
+        conn.execute("INSERT INTO students_fts(students_fts) VALUES('integrity-check')")
+        conn.close()

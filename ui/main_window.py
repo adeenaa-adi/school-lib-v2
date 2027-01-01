@@ -1,5 +1,7 @@
 """Main application window: sidebar navigation, page stack, and top bar."""
 
+import logging
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -13,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import config, utils
+from app import config, database, utils
 from services import backup_service, excel_service
 from ui.books_page import BooksPage
 from ui.dashboard import DashboardPage
@@ -277,3 +279,13 @@ class MainWindow(QMainWindow):
         backup_service.set_backup_folder(settings.get("backup_path", ""))
         excel_service.set_export_folder(settings.get("export_path", ""))
         self.refresh_all()
+
+    def closeEvent(self, event):
+        try:
+            backup_service.auto_backup_on_exit()
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Auto-backup on exit failed", exc_info=True
+            )
+        database.close_connections()
+        super().closeEvent(event)

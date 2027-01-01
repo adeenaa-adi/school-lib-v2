@@ -4,6 +4,7 @@ Backups are timestamped copies of ``library.db``. Restore always creates an
 automatic safety backup of the current database first, then replaces it.
 """
 
+import logging
 import os
 import shutil
 import sqlite3
@@ -12,6 +13,7 @@ from datetime import datetime
 from app import config, database, utils
 from services import ServiceError
 
+logger = logging.getLogger(__name__)
 _backup_folder = None
 
 
@@ -64,6 +66,102 @@ def backup_database(directory: str = None) -> str:
     return dest
 
 
+def create_safety_backup(subfolder: str) -> str | None:
+    """Create a timestamped safety backup under the configured backup folder."""
+    if not os.path.exists(config.DATABASE_PATH):
+        return None
+    base_dir = utils.resolve_dir(
+        _backup_folder or utils.get_setting("backup_path", ""),
+        config.BACKUPS_DIR,
+    )
+    safety_dir = os.path.join(base_dir, subfolder)
+    try:
+        return backup_database(safety_dir)
+    except ServiceError:
+        os.makedirs(safety_dir, exist_ok=True)
+        safety_path = os.path.join(
+            safety_dir, f"safety_{_timestamp_for_filename()}.db"
+        )
+        shutil.copy2(config.DATABASE_PATH, safety_path)
+        return safety_path
+
+
+def prune_backups(directory: str, keep: int, prefix: str = "auto_backup_") -> list[str]:
+    """Keep only the newest ``keep`` matching .db backups in ``directory``."""
+    if keep <= 0 or not os.path.isdir(directory):
+        return []
+    files = sorted(
+        (
+            f for f in os.listdir(directory)
+            if f.startswith(prefix) and f.endswith(".db")
+            and os.path.isfile(os.path.join(directory, f))
+        ),
+        reverse=True,
+    )
+    deleted = []
+    for name in files[keep:]:
+        path = os.path.join(directory, name)
+        try:
+            os.remove(path)
+            deleted.append(path)
+        except OSError as exc:
+            logger.warning("Could not remove old backup %s: %s", path, exc)
+    return deleted
+
+
+def auto_backup_on_exit() -> str | None:
+    """Create (or refresh) today's auto-backup and enforce retention limit."""
+    enabled = str(utils.get_setting("auto_backup_on_exit", "1")).strip().lower()
+    if enabled in ("0", "false", "no", "off"):
+        return None
+    if not os.path.exists(config.DATABASE_PATH):
+        return None
+
+    base_dir = utils.resolve_dir(
+        _backup_folder or utils.get_setting("backup_path", ""),
+        config.BACKUPS_DIR,
+    )
+    auto_dir = os.path.join(base_dir, "auto_on_exit")
+    os.makedirs(auto_dir, exist_ok=True)
+    dest = os.path.join(auto_dir, f"auto_backup_{utils.today_str()}.db")
+    tmp_dest = dest + ".tmp"
+
+    source = backup_conn = None
+    try:
+        source = sqlite3.connect(config.DATABASE_PATH)
+        backup_conn = sqlite3.connect(tmp_dest)
+        with backup_conn:
+            source.backup(backup_conn)
+    except sqlite3.Error as exc:
+        raise ServiceError("Auto-backup failed.") from exc
+    finally:
+        if backup_conn is not None:
+            backup_conn.close()
+        if source is not None:
+            source.close()
+
+    try:
+        os.replace(tmp_dest, dest)
+    except OSError as exc:
+        if os.path.exists(tmp_dest):
+            try:
+                os.remove(tmp_dest)
+            except OSError:
+                pass
+        raise ServiceError("Auto-backup could not replace daily snapshot.") from exc
+
+    try:
+        retention = int(utils.get_setting("backup_retention_count", "14") or 14)
+    except (ValueError, TypeError):
+        retention = 14
+    retention = max(1, retention)
+    prune_backups(auto_dir, keep=retention, prefix="auto_backup_")
+
+    utils.set_setting("last_backup_at", utils.now_timestamp())
+    utils.log_activity("DB_AUTO_BACKUP", f"Auto-backup created: {dest}")
+    return dest
+
+
 _REQUIRED_TABLES = {"books", "students", "book_issues", "settings", "activity_logs"}
 
 
@@ -108,18 +206,7 @@ def restore_database(backup_path: str) -> str:
             check.close()
 
     # 2) Auto-backup current database before overwriting.
-    safety_path = None
-    if os.path.exists(config.DATABASE_PATH):
-        safety_dir = os.path.join(config.BACKUPS_DIR, "auto_before_restore")
-        try:
-            safety_path = backup_database(safety_dir)
-        except ServiceError:
-            # If even the safety backup fails, fall back to a plain file copy.
-            os.makedirs(safety_dir, exist_ok=True)
-            safety_path = os.path.join(
-                safety_dir, f"pre_restore_{_timestamp_for_filename()}.db"
-            )
-            shutil.copy2(config.DATABASE_PATH, safety_path)
+    safety_path = create_safety_backup("auto_before_restore")
 
     # 3) Close cached connections, replace the live database file atomically,
     #    then drop stale WAL sidecars so they are not replayed onto it.
