@@ -19,6 +19,7 @@ block_cipher = None
 datas = [
     ("assets/icons/app_icon.ico", "assets/icons"),
     ("assets/images/logo.png", "assets/images"),
+    ("assets/assistant_model.json.gz", "assets"),
     ("database/schema.sql", "database"),
 ]
 

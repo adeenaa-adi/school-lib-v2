@@ -61,6 +61,7 @@ ICONS_DIR = os.path.join(ASSETS_DIR, "icons")
 IMAGES_DIR = os.path.join(ASSETS_DIR, "images")
 LOGO_PATH = os.path.join(IMAGES_DIR, "logo.png")
 APP_ICON_PATH = os.path.join(ICONS_DIR, "app_icon.ico")
+ASSISTANT_MODEL_PATH = os.path.join(ASSETS_DIR, "assistant_model.json.gz")
 
 # Folders that must exist on first run.
 REQUIRED_DIRS = [DATABASE_DIR, EXPORTS_DIR, BACKUPS_DIR]

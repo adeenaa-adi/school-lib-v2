@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 
 from app import config, database, utils
-from services import ServiceError, book_service, issue_service, report_service, student_service
+from services import ServiceError, book_service, issue_service, nlu_model, report_service, student_service
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -102,6 +102,10 @@ _DESTRUCTIVE_VERBS = {
     "promotion": ("Year-end class promotion is disabled in chat for safety. Use Student Management → Year-End Promotion.", (2, "Open Students")),
     "rollover": ("Year-end rollover is disabled in chat for safety. Use Student Management → Year-End Promotion.", (2, "Open Students")),
     "graduate": ("Graduating classes is disabled in chat for safety. Use Student Management → Year-End Promotion.", (2, "Open Students")),
+    "kalayu": ("Deleting records is disabled in chat for safety. Please use the dedicated Books or Student Management screen.", (1, "Open Books")),
+    "kalayuka": ("Deleting records is disabled in chat for safety. Please use the dedicated Books or Student Management screen.", (1, "Open Books")),
+    "neekku": ("Deleting records is disabled in chat for safety. Please use the dedicated Books or Student Management screen.", (1, "Open Books")),
+    "maaykku": ("Deleting records is disabled in chat for safety. Please use the Settings or management screens.", (6, "Open Settings")),
 }
 
 
@@ -425,13 +429,60 @@ def _check_safety_block(norm_text: str) -> AssistantResponse | None:
     return None
 
 
+_MANGLISH_SUFFIX_RE = re.compile(
+    r"^([A-Za-z0-9-]+?)(?:inte|ude|inu|ekku|kku|il|nu)$",
+    re.IGNORECASE,
+)
+_MANGLISH_FILLERS = frozenset({
+    "kanikku", "tharu", "parayu", "undo", "aano", "und", "ulla", "ethra",
+    "cheyyu", "edukku", "kodukku", "thannu", "thirichu", "thirike",
+    "puthiya", "cherkku", "book", "books", "kayyil", "kaiyil", "edutha",
+    "kodutha", "pole", "vere", "thazhe", "mukalil", "roopa", "roopakku",
+    "vila", "rate", "copy", "copies", "ennam", "baki", "ippol", "aaranu",
+    "aarude", "aarokke", "thannilla", "ennokke", "ethokke", "aaya", "ella",
+    "kooduthal", "kurachu", "kuravulla", "illatha", "theernna", "kazhinja",
+    "oru", "ee",
+})
+
+
+def _strip_manglish_suffix(token: str) -> str:
+    m = _MANGLISH_SUFFIX_RE.match(token)
+    if m and len(m.group(1)) >= 3:
+        return m.group(1)
+    return token
+
+
+def _clean_manglish_entity(text: str) -> str:
+    """Strip common Malayalam case suffixes and filler words for entity lookup."""
+    out = []
+    for raw_tok in (text or "").split():
+        core = raw_tok.strip(".,?!'\"")
+        if not core:
+            continue
+        low = core.lower()
+        if low in _MANGLISH_FILLERS:
+            continue
+        stripped = _strip_manglish_suffix(core)
+        out.append(stripped)
+    return " ".join(out).strip()
+
+
 # ---------------------------------------------------------------------------
 # Read Intent Helpers
 # ---------------------------------------------------------------------------
 def _extract_class_division(text: str) -> tuple[str | None, str | None]:
     class_name = None
     division = None
-    m_cls = re.search(r"\b(?:class|std|grade)\s+([A-Za-z0-9]+)\b", text, re.IGNORECASE)
+    # Match "10th class" / "9th std" before standard "class 10".
+    m_ord = re.search(r"\b(\d+)(?:st|nd|rd|th)\s+(?:class|std|grade)\b", text, re.IGNORECASE)
+    if m_ord:
+        class_name = m_ord.group(1).strip()
+        rest = text[m_ord.end():]
+        m_div = re.match(r"\s+(?:div(?:ision)?\s+)?([A-Za-z])\b", rest, re.IGNORECASE)
+        if m_div:
+            division = m_div.group(1).upper()
+        return class_name, division
+    m_cls = re.search(r"\b(?:class|std|grade)\s+([A-Za-z0-9]+)(?:il)?\b", text, re.IGNORECASE)
     if m_cls:
         class_name = m_cls.group(1).strip()
         rest = text[m_cls.end():]
@@ -463,6 +514,9 @@ def _extract_threshold(text: str, default: int = DEFAULT_LOW_STOCK) -> int:
 
 def _extract_student_code(text: str) -> str | None:
     for tok in re.findall(r"[A-Za-z0-9-]+", text):
+        base = _strip_manglish_suffix(tok)
+        if _CODE_RE.match(base):
+            return base.upper()
         if _CODE_RE.match(tok):
             return tok.upper()
     return None
@@ -677,11 +731,11 @@ def _handle_student_lookup(raw_text: str, norm_text: str) -> AssistantResponse:
     if not target:
         cleaned = re.sub(
             r"\b(?:what|books|does|has|have|currently|issued|borrowed|pending|"
-            r"history|of|for|student|show|find|lookup|check|the|right|now)\b",
+            r"history|of|for|student|show|find|lookup|check|the|right|now|else)\b",
             " ",
             norm_text,
         )
-        target = " ".join(cleaned.split()).strip(" ?.,'\"")
+        target = _clean_manglish_entity(" ".join(cleaned.split()).strip(" ?.,'\""))
     students = resolve_students(target, active_only=False, limit=MAX_CHOICES)
     if not students:
         return AssistantResponse(
@@ -1465,11 +1519,11 @@ def _handle_capabilities() -> AssistantResponse:
 def _handle_book_fact(raw_text: str, norm_text: str, kind: str, ctx: ConversationContext) -> AssistantResponse:
     cleaned = re.sub(
         r"\b(?:is|are|do|we|have|has|any|how|many|much|does|cost|price|of|copies|copy|"
-        r"available|availability|left|in|stock|number|no|code|the|a|an|for|about|please)\b",
+        r"available|availability|left|in|stock|number|no|code|the|a|an|for|about|please|ethra|aano|undo|und|vila|rate|roopa)\b",
         " ",
         norm_text,
     )
-    term = " ".join(cleaned.split()).strip(" ?.,'\"")
+    term = _clean_manglish_entity(" ".join(cleaned.split()).strip(" ?.,'\""))
     if not term and ctx.last_book:
         books = [ctx.last_book]
     else:
@@ -1574,43 +1628,43 @@ def _handle_date_circulation(norm_text: str, ctx: ConversationContext) -> Assist
     label = sql = None
     params: tuple = ()
 
-    if re.search(r"\bdue\s+tomorrow\b", norm_text):
+    if re.search(r"\bdue\s+tomorrow\b|\bnale\b.*\bdue\b|\bdue\b.*\bnale\b|\bnale\s+thirichu\s+tharenda\b", norm_text):
         label = "due tomorrow"
         sql = "bi.status = 'ISSUED' AND bi.due_date = ?"
         params = (tomorrow_s,)
-    elif re.search(r"\bdue\s+today\b", norm_text):
+    elif re.search(r"\bdue\s+today\b|\b(?:innu|innathe)\b.*\bdue\b|\binnu\s+thirichu\s+tharenda\b", norm_text):
         label = "due today"
         sql = "bi.status = 'ISSUED' AND bi.due_date = ?"
         params = (today_s,)
-    elif re.search(r"\bdue\s+(?:this\s+week|soon|next\s+7\s+days)\b", norm_text):
+    elif re.search(r"\bdue\s+(?:this\s+week|soon|next\s+7\s+days)\b|\bee\s+aazhcha\b.*\bdue\b", norm_text):
         label = "due this week"
         sql = "bi.status = 'ISSUED' AND bi.due_date >= ? AND bi.due_date <= ?"
         params = (today_s, week_ahead_s)
-    elif re.search(r"\breturned\s+yesterday\b", norm_text):
+    elif re.search(r"\breturned\s+yesterday\b|\binnale\s+thirichu\s+thanna\b", norm_text):
         label = "returned yesterday"
         sql = "bi.status = 'RETURNED' AND bi.return_date = ?"
         params = (yesterday_s,)
-    elif re.search(r"\breturned\s+today\b", norm_text):
+    elif re.search(r"\breturned\s+today\b|\binnu\s+thirichu\s+thanna\b", norm_text):
         label = "returned today"
         sql = "bi.status = 'RETURNED' AND bi.return_date = ?"
         params = (today_s,)
-    elif re.search(r"\breturned\s+this\s+week\b", norm_text):
+    elif re.search(r"\breturned\s+this\s+week\b|\bee\s+aazhcha\s+thirichu\s+thanna\b", norm_text):
         label = "returned this week"
         sql = "bi.status = 'RETURNED' AND bi.return_date >= ? AND bi.return_date <= ?"
         params = (week_ago_s, today_s)
-    elif re.search(r"\bissued\s+yesterday\b", norm_text):
+    elif re.search(r"\bissued\s+yesterday\b|\binnale\s+(?:edutha|kodutha)\b", norm_text):
         label = "issued yesterday"
         sql = "bi.issue_date = ?"
         params = (yesterday_s,)
-    elif re.search(r"\bissued\s+today\b", norm_text):
+    elif re.search(r"\bissued\s+today\b|\binnu\s+(?:edutha|kodutha)\b", norm_text):
         label = "issued today"
         sql = "bi.issue_date = ?"
         params = (today_s,)
-    elif re.search(r"\bissued\s+this\s+week\b", norm_text):
+    elif re.search(r"\bissued\s+this\s+week\b|\bee\s+aazhcha\s+(?:edutha|kodutha)\b", norm_text):
         label = "issued this week"
         sql = "bi.issue_date >= ? AND bi.issue_date <= ?"
         params = (week_ago_s, today_s)
-    elif re.search(r"\bissued\s+this\s+month\b", norm_text):
+    elif re.search(r"\bissued\s+this\s+month\b|\bee\s+masam\s+(?:edutha|kodutha)\b", norm_text):
         label = "issued this month"
         sql = "bi.issue_date >= ? AND bi.issue_date <= ?"
         params = (month_ago_s, today_s)
@@ -1827,7 +1881,160 @@ def _handle_inactive_books() -> AssistantResponse:
     )
 
 
+def _try_manglish_write_intent(raw: str) -> AssistantResponse | None:
+    # "<student>inu <book> kodukku / issue cheyyu"
+    m_ml_iss = re.match(
+        r"^\s*([A-Za-z0-9-]+?(?:inu|nu|ekku|kku))\s+(.+?)\s+(?:kodukku|issue\s+cheyyu|tharu)\s*[?.!]*$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_ml_iss:
+        stu = _strip_manglish_suffix(m_ml_iss.group(1).strip())
+        book = m_ml_iss.group(2).strip()
+        return _handle_issue_intent(f"issue {book} to {stu}")
+
+    # "<student> [book] thirichu thannu / thirike thannu / return cheyyu"
+    m_ml_ret = re.match(
+        r"^\s*(.+?)\s+(?:thirichu\s+thannu|thirike\s+thannu|thirichu\s+kondu\s+vannu|return\s+cheyyu|check\s+in\s+cheyyu)\s*[?.!]*$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_ml_ret:
+        body = _clean_manglish_entity(m_ml_ret.group(1))
+        if body:
+            return _handle_return_intent(f"return {body}")
+
+    # "puthiya book cherkku <fields>" / "new book add cheyyu <fields>"
+    m_ml_ab = re.match(
+        r"^\s*(?:oru\s+)?(?:puthiya|new)\s+(?:book|pusthakam)\s+(?:cherkku|add\s+cheyyu)(?:\s+(.*))?$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_ml_ab:
+        rest = (m_ml_ab.group(1) or "").strip()
+        return _handle_add_book_intent(f"add book {rest}".strip(), prefix_tokens=2)
+
+    # "puthiya student cherkku <fields>" / "new student add cheyyu <fields>"
+    m_ml_as = re.match(
+        r"^\s*(?:oru\s+)?(?:puthiya|new)\s+student\s+(?:cherkku|add\s+cheyyu|register\s+cheyyu)(?:\s+(.*))?$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_ml_as:
+        rest = (m_ml_as.group(1) or "").strip()
+        return _handle_add_student_intent(f"add student {rest}".strip(), prefix_tokens=2)
+
+    return None
+
+
+def _dispatch_nlu_intent(
+    intent: str, resolved_raw: str, norm: str, ctx: ConversationContext
+) -> AssistantResponse | None:
+    """Dispatch a high-confidence NLU-predicted intent to the right handler."""
+    if intent == "greeting":
+        return _handle_greeting()
+    if intent == "thanks":
+        return _handle_thanks()
+    if intent == "capabilities":
+        return _handle_capabilities()
+    if intent == "help":
+        return _handle_help(norm)
+    if intent == "safety_blocked":
+        blocked = _check_safety_block(norm)
+        if blocked is not None:
+            return blocked
+        return AssistantResponse(
+            reply="That action is disabled in chat for safety. Please use the dedicated screen in the sidebar."
+        )
+    if intent == "summary":
+        ctx.last_intent = "summary"
+        return _handle_summary()
+    if intent == "overdue_notice":
+        cls, div = _extract_class_division(resolved_raw)
+        ctx.last_intent = "overdue_notice"
+        if cls:
+            ctx.last_class, ctx.last_division = cls, div
+        res = _handle_overdue_notice(norm)
+        ctx.last_rows, ctx.last_row_kind = res.rows, "issue"
+        return res
+    if intent == "overdue":
+        cls, div = _extract_class_division(resolved_raw)
+        ctx.last_intent = "overdue"
+        ctx.last_class, ctx.last_division = cls, div
+        res = _handle_overdue(norm)
+        ctx.last_rows, ctx.last_row_kind = res.rows, "issue"
+        return res
+    if intent == "pending":
+        cls, div = _extract_class_division(resolved_raw)
+        ctx.last_intent = "pending"
+        ctx.last_class, ctx.last_division = cls, div
+        res = _handle_pending(norm)
+        ctx.last_rows, ctx.last_row_kind = res.rows, "issue"
+        return res
+    if intent in ("due_date_query", "date_circulation"):
+        return _handle_date_circulation(norm, ctx)
+    if intent == "who_has_book":
+        return _handle_who_has_book(resolved_raw, norm, ctx)
+    if intent == "book_availability":
+        return _handle_book_fact(resolved_raw, norm, "availability", ctx)
+    if intent == "book_price":
+        return _handle_book_fact(resolved_raw, norm, "price", ctx)
+    if intent == "low_stock":
+        return _handle_stock(out_of_stock=False, norm_text=norm)
+    if intent == "out_of_stock":
+        return _handle_stock(out_of_stock=True, norm_text=norm)
+    if intent == "most_issued":
+        return _handle_most_issued()
+    if intent == "top_readers":
+        return _handle_top_readers(ctx)
+    if intent == "categories":
+        return _handle_categories()
+    if intent == "price_filter":
+        return _handle_price_filter(norm, ctx)
+    if intent == "student_list":
+        return _handle_student_list(resolved_raw, norm, ctx)
+    if intent == "student_lookup":
+        res = _handle_student_lookup(resolved_raw, norm)
+        code = _extract_student_code(resolved_raw)
+        if code:
+            st_hits = resolve_students(code, active_only=False, limit=1)
+            if st_hits:
+                ctx.last_student = st_hits[0]
+        else:
+            cleaned = re.sub(
+                r"\b(?:what|books|does|has|have|currently|issued|borrowed|pending|"
+                r"history|of|for|student|show|find|lookup|check|the|right|now|else)\b",
+                " ",
+                norm,
+            )
+            name_q = _clean_manglish_entity(" ".join(cleaned.split()).strip(" ?.,'\""))
+            if name_q:
+                st_hits = resolve_students(name_q, active_only=False, limit=2)
+                if len(st_hits) == 1:
+                    ctx.last_student = st_hits[0]
+        ctx.last_intent = "student_lookup"
+        return res
+    if intent == "recommendations":
+        return _handle_recommendations(resolved_raw, norm)
+    if intent == "issue_book":
+        ml = _try_manglish_write_intent(resolved_raw)
+        return ml if ml is not None else _handle_issue_intent(resolved_raw)
+    if intent == "return_book":
+        ml = _try_manglish_write_intent(resolved_raw)
+        return ml if ml is not None else _handle_return_intent(resolved_raw)
+    if intent == "add_book":
+        ml = _try_manglish_write_intent(resolved_raw)
+        return ml if ml is not None else _handle_add_book_intent(resolved_raw)
+    if intent == "add_student":
+        ml = _try_manglish_write_intent(resolved_raw)
+        return ml if ml is not None else _handle_add_student_intent(resolved_raw)
+    return None
+
+
 def _try_natural_write_intent(raw: str, norm: str) -> AssistantResponse | None:
+    ml_write = _try_manglish_write_intent(raw)
+    if ml_write is not None:
+        return ml_write
     # "<student> wants [to borrow/take] <book>"
     m_want = re.match(
         r"^\s*(.+?)\s+(?:wants?|needs?|would\s+like)(?:\s+to\s+(?:borrow|take|issue|check\s+out))?\s+(.+?)\s*[?.!]*$",
@@ -2212,5 +2419,25 @@ def handle_query(text: str, context: ConversationContext | None = None) -> Assis
     ):
         return _handle_help(norm)
 
-    # 3) Universal smart lookup fallback (stock_no, students, books together).
+    # 3) Bundled custom NLU model (English + Manglish) before universal fallback.
+    intent, confidence, _ = nlu_model.predict_intent(resolved_raw)
+    if intent in ("help", "greeting", "thanks", "capabilities"):
+        # Never let a generic conversational label hijack an exact book/student title.
+        exact_title = None
+        try:
+            exact_title = database.fetch_one(
+                "SELECT id FROM books WHERE LOWER(title) = LOWER(?) LIMIT 1",
+                (resolved_raw.strip(),),
+            )
+        except database.DatabaseError:
+            exact_title = None
+        if exact_title is not None:
+            return _handle_universal_lookup(resolved_raw, norm, ctx)
+    min_conf = 0.80 if intent in ("help", "greeting", "thanks", "capabilities") else 0.55
+    if confidence >= min_conf:
+        nlu_res = _dispatch_nlu_intent(intent, resolved_raw, norm, ctx)
+        if nlu_res is not None:
+            return nlu_res
+
+    # 4) Universal smart lookup fallback (stock_no, students, books together).
     return _handle_universal_lookup(resolved_raw, norm, ctx)

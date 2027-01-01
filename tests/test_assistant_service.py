@@ -670,3 +670,101 @@ def test_multi_turn_conversation_memory(fresh_db, sample_book, sample_student):
     assert ret_first.pending_action is not None
     assert ret_first.pending_action.kind == "return"
     assert ret_first.pending_action.fields["issue_id"] == pend.rows[0]["issue_id"]
+
+
+def test_manglish_greetings_read_intents_and_safety(fresh_db, sample_student):
+    from datetime import datetime, timedelta
+    from app import utils
+    from services import issue_service
+
+    b1 = book_service.add_book(
+        {
+            "title": "Mathematics",
+            "author": "R.D. Sharma",
+            "category": "Academic",
+            "total_quantity": 2,
+            "price": 495.0,
+            "stock_no": "STK-001",
+        }
+    )
+    book_service.add_book(
+        {"title": "Empty Book", "author": "X", "category": "Ref", "total_quantity": 0}
+    )
+    today_s = utils.today_str()
+    tomorrow_s = (datetime.now().date() + timedelta(days=1)).strftime(utils.DATE_FORMAT)
+    issue_service.issue_book(sample_student["id"], b1, "2020-01-01", "2020-01-08")
+    b2 = book_service.add_book(
+        {"title": "Physics", "author": "Verma", "category": "Science", "total_quantity": 3}
+    )
+    issue_service.issue_book(sample_student["id"], b2, today_s, tomorrow_s)
+
+    assert "books" in assistant_service.handle_query("namaskaram").reply.lower()
+    assert "welcome" in assistant_service.handle_query("nanni").reply.lower()
+    assert "total books" in assistant_service.handle_query("innathe summary").reply.lower()
+
+    ov = assistant_service.handle_query("10th class overdue ethra und")
+    assert len(ov.rows) == 1
+    assert ov.rows[0]["student_code"] == "STU001"
+
+    notice = assistant_service.handle_query("overdue notice undakku class 10")
+    assert notice.copy_text is not None and "Rahul" in notice.copy_text
+
+    pend = assistant_service.handle_query("aarokke book thirichu thannilla")
+    assert len(pend.rows) == 2
+
+    due_tom = assistant_service.handle_query("nale due ulla books")
+    assert len(due_tom.rows) == 1
+
+    avail = assistant_service.handle_query("mathematics available aano")
+    assert "yes" in avail.reply.lower() and "1" in avail.reply
+
+    price = assistant_service.handle_query("mathematics vila ethra")
+    assert "495" in price.reply
+
+    low = assistant_service.handle_query("stock kuravulla books")
+    assert len(low.rows) >= 1
+
+    oos = assistant_service.handle_query("stock illatha books")
+    assert any(r["title"] == "Empty Book" for r in oos.rows)
+
+    pop = assistant_service.handle_query("ettavum kooduthal edutha books")
+    assert len(pop.rows) >= 2
+
+    slook = assistant_service.handle_query("rahulinte books kanikku")
+    assert "Rahul" in slook.reply
+
+    slist = assistant_service.handle_query("class 10 il ethra students und")
+    assert "1" in slist.reply and len(slist.rows) == 1
+
+    # Destructive Manglish commands are always blocked.
+    for bad in ("STU001 delete cheyyu", "book kalayu", "backup restore cheyyu"):
+        res = assistant_service.handle_query(bad)
+        assert res.pending_action is None
+        assert "disabled" in res.reply.lower() or "cannot" in res.reply.lower()
+
+
+def test_manglish_confirmed_write_staging(fresh_db, sample_book, sample_student):
+    from services import issue_service
+
+    iss = assistant_service.handle_query("rahulinu mathematics kodukku")
+    assert iss.pending_action is not None and iss.pending_action.kind == "issue"
+    assert iss.pending_action.fields["student_id"] == sample_student["id"]
+    assert iss.pending_action.fields["book_id"] == sample_book["id"]
+    # DB untouched until confirmed
+    assert book_service.get_book(sample_book["id"])["available_quantity"] == 5
+
+    issue_service.issue_book(sample_student["id"], sample_book["id"], "2026-07-01", "2026-07-08")
+    ret = assistant_service.handle_query("rahul book thirichu thannu")
+    assert ret.pending_action is not None and ret.pending_action.kind == "return"
+
+    ab = assistant_service.handle_query("puthiya book cherkku Clean Code qty 4")
+    assert ab.pending_action is not None and ab.pending_action.kind == "add_book"
+    assert ab.pending_action.fields["title"] == "Clean Code"
+    assert ab.pending_action.fields["total_quantity"] == 4
+
+    ast = assistant_service.handle_query("puthiya student cherkku STU066 Kiran class 9 A")
+    assert ast.pending_action is not None and ast.pending_action.kind == "add_student"
+    assert ast.pending_action.fields["student_code"] == "STU066"
+    assert ast.pending_action.fields["name"] == "Kiran"
+    assert ast.pending_action.fields["class_name"] == "9"
+    assert ast.pending_action.fields["division"] == "A"
