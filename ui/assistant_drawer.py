@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QDoubleSpinBox,
@@ -26,18 +26,19 @@ from PySide6.QtWidgets import (
 )
 
 from app.config import COLORS
-from services import assistant_service, excel_service
+from app import database
+from services import ServiceError, assistant_service, excel_service, local_llm_service
 from services.assistant_service import ActionChoice, AssistantResponse, PendingAction
 from ui import theme
-from ui.workers import run_worker
+from ui.workers import Worker, run_worker
 
 _QUICK_PROMPTS = [
+    ("Library Health", "library health"),
     ("Overdue Books", "overdue books"),
     ("Today's Summary", "today summary"),
     ("Low Stock", "low stock books"),
     ("Overdue Notice", "draft overdue notice"),
     ("Add Book", "add book"),
-    ("Help", "help"),
 ]
 
 
@@ -212,6 +213,7 @@ class AssistantDrawer(QFrame):
         self._context = assistant_service.ConversationContext()
         self._messages: list[QWidget] = []
         self._confirmation_cards: list[_ConfirmationCard] = []
+        self._pending_workers: set = set()
 
         self.setObjectName("assistantDrawer")
         self.setFixedWidth(360)
@@ -244,12 +246,13 @@ class AssistantDrawer(QFrame):
         title.setStyleSheet("font-size: 14px; font-weight: 700; color: #111827;")
         h_layout.addWidget(title)
 
-        badge = QLabel("Offline")
-        badge.setStyleSheet(
+        self.mode_badge = QLabel("Offline · NLU")
+        self.mode_badge.setStyleSheet(
             "background: #DCFCE7; color: #166534; border-radius: 9px; "
             "padding: 2px 7px; font-size: 10px; font-weight: 700;"
         )
-        h_layout.addWidget(badge)
+        h_layout.addWidget(self.mode_badge)
+        self.refresh_mode_badge()
         h_layout.addStretch()
 
         clear_btn = QPushButton("Clear")
@@ -324,13 +327,29 @@ class AssistantDrawer(QFrame):
         self.input_box.returnPressed.connect(self._on_send_clicked)
         i_layout.addWidget(self.input_box, 1)
 
-        send_btn = theme.make_button("Send", "primary")
-        send_btn.setStyleSheet("padding: 7px 14px; font-size: 12px;")
-        send_btn.clicked.connect(self._on_send_clicked)
-        i_layout.addWidget(send_btn)
+        self.send_btn = theme.make_button("Send", "primary")
+        self.send_btn.setStyleSheet("padding: 7px 14px; font-size: 12px;")
+        self.send_btn.clicked.connect(self._on_send_clicked)
+        i_layout.addWidget(self.send_btn)
         root.addWidget(input_wrap)
 
     # -- Public API ---------------------------------------------------------
+    def refresh_mode_badge(self) -> None:
+        cfg = local_llm_service.get_ai_config()
+        if cfg["ai_mode"] == "ollama" and cfg["ollama_model"]:
+            model_short = cfg["ollama_model"][:16]
+            self.mode_badge.setText(f"AI · {model_short}")
+            self.mode_badge.setStyleSheet(
+                "background: #DBEAFE; color: #1E40AF; border-radius: 9px; "
+                "padding: 2px 7px; font-size: 10px; font-weight: 700;"
+            )
+        else:
+            self.mode_badge.setText("Offline · NLU")
+            self.mode_badge.setStyleSheet(
+                "background: #DCFCE7; color: #166534; border-radius: 9px; "
+                "padding: 2px 7px; font-size: 10px; font-weight: 700;"
+            )
+
     def focus_input(self) -> None:
         self.input_box.setFocus()
 
@@ -349,8 +368,64 @@ class AssistantDrawer(QFrame):
             return
         self.input_box.clear()
         self._add_user_bubble(query)
-        response = assistant_service.handle_query(query, context=self._context)
-        self._add_assistant_bubble(response)
+
+        if not local_llm_service.is_local_ai_enabled():
+            try:
+                response = assistant_service.handle_query(query, context=self._context)
+            except (ServiceError, database.DatabaseError) as exc:
+                response = AssistantResponse(reply=f"Sorry, I could not complete that: {exc}", ok=False)
+            self._add_assistant_bubble(response)
+            return
+
+        # Non-blocking Local AI (Ollama) query with automatic offline fallback.
+        self.input_box.setEnabled(False)
+        self.send_btn.setEnabled(False)
+        thinking = QLabel("Thinking with local AI...")
+        thinking.setStyleSheet(
+            "background: #EFF6FF; color: #1E40AF; border: 1px solid #BFDBFE; "
+            "border-radius: 10px; padding: 8px 11px; font-size: 12px; font-style: italic;"
+        )
+        self._append_widget(thinking)
+
+        worker = Worker(local_llm_service.ask_with_fallback, query, self._context)
+        self._pending_workers.add(worker)
+
+        def _finish(result):
+            self._pending_workers.discard(worker)
+            self._remove_widget(thinking)
+            self.input_box.setEnabled(True)
+            self.send_btn.setEnabled(True)
+            response, source = result
+            if source == "offline":
+                self.mode_badge.setText("Offline fallback")
+                self.mode_badge.setStyleSheet(
+                    "background: #FEF3C7; color: #92400E; border-radius: 9px; "
+                    "padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                )
+            else:
+                self.refresh_mode_badge()
+            self._add_assistant_bubble(response)
+
+        def _error(msg):
+            self._pending_workers.discard(worker)
+            self._remove_widget(thinking)
+            self.input_box.setEnabled(True)
+            self.send_btn.setEnabled(True)
+            try:
+                resp = assistant_service.handle_query(query, context=self._context)
+            except (ServiceError, database.DatabaseError) as exc:
+                resp = AssistantResponse(reply=f"Sorry, I could not complete that: {exc}", ok=False)
+            self._add_assistant_bubble(resp)
+
+        worker.signals.finished.connect(_finish)
+        worker.signals.error.connect(_error)
+        QThreadPool.globalInstance().start(worker)
+
+    def _remove_widget(self, widget: QWidget) -> None:
+        if widget in self._messages:
+            self._messages.remove(widget)
+        self.thread_layout.removeWidget(widget)
+        widget.deleteLater()
 
     def message_count(self) -> int:
         return len(self._messages)
@@ -494,6 +569,22 @@ class AssistantDrawer(QFrame):
             footer.addStretch()
             layout.addLayout(footer)
 
+        # Follow-up suggestion pills.
+        if response.suggestions:
+            sug_row = QHBoxLayout()
+            sug_row.setSpacing(5)
+            for sug in response.suggestions[:4]:
+                pill = QPushButton(sug.label)
+                pill.setCursor(Qt.PointingHandCursor)
+                pill.setStyleSheet(
+                    "background: #F1F5F9; color: #334155; border: 1px solid #CBD5E1; "
+                    "border-radius: 10px; padding: 3px 8px; font-size: 10px; font-weight: 600;"
+                )
+                pill.clicked.connect(lambda _=False, s=sug: self._on_choice_clicked(s))
+                sug_row.addWidget(pill)
+            sug_row.addStretch()
+            layout.addLayout(sug_row)
+
         self._append_widget(card)
 
     def _build_preview_table(self, response: AssistantResponse) -> QTableWidget:
@@ -582,7 +673,7 @@ class AssistantDrawer(QFrame):
             theme.show_error(parent, msg)
 
         run_worker(
-            self,
+            self.main_window if isinstance(self.main_window, QWidget) else self,
             excel_service.export_rows,
             on_ok,
             on_err,

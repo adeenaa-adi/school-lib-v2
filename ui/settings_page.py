@@ -5,6 +5,7 @@ import logging
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -12,13 +13,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from app import database, utils
-from services import ServiceError, backup_service, excel_service
+from app import config, database, utils
+from services import ServiceError, backup_service, excel_service, local_llm_service
 from ui import theme
 from ui.workers import run_worker
 
@@ -36,13 +38,24 @@ class SettingsPage(QWidget):
         self._build_ui()
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet(f"QScrollArea {{ background: {config.COLORS['background']}; border: none; }}")
+        outer.addWidget(scroll)
+
+        container = QWidget()
+        container.setStyleSheet(f"background: {config.COLORS['background']};")
+        scroll.setWidget(container)
+
+        layout = QVBoxLayout(container)
         layout.setContentsMargins(28, 24, 28, 24)
         layout.setSpacing(16)
 
         title = QLabel("Settings")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("Manage school, library, and backup settings.")
+        subtitle = QLabel("Manage school, library, AI assistant, and backup settings.")
         subtitle.setObjectName("pageSubtitle")
         layout.addWidget(title)
         layout.addWidget(subtitle)
@@ -52,6 +65,7 @@ class SettingsPage(QWidget):
         columns.addWidget(self._settings_card(), 1)
         columns.addWidget(self._backup_card(), 1)
         layout.addLayout(columns)
+        layout.addWidget(self._ai_card())
         layout.addStretch()
 
     def _settings_card(self) -> QFrame:
@@ -151,6 +165,88 @@ class SettingsPage(QWidget):
         v.addStretch()
         return card
 
+    def _ai_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(18, 16, 18, 18)
+        v.setSpacing(10)
+
+        header = QLabel("AI Assistant (Optional Local AI via Ollama)")
+        header.setObjectName("sectionTitle")
+        v.addWidget(header)
+
+        hint = QLabel(
+            "Built-in Offline NLU runs in <5 ms on any PC (English + Manglish, 0 MB download). "
+            "Optionally enable local Ollama for full conversational tool-calling with automatic offline fallback."
+        )
+        hint.setObjectName("hintLabel")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.ai_mode_combo = QComboBox()
+        self.ai_mode_combo.addItem("Built-in Offline NLU (Fastest)", "offline")
+        self.ai_mode_combo.addItem("Hybrid: Local AI (Ollama) + Offline Fallback", "ollama")
+
+        self.ollama_url_input = QLineEdit()
+        self.ollama_url_input.setPlaceholderText("http://localhost:11434")
+
+        self.ollama_model_combo = QComboBox()
+        self.ollama_model_combo.setEditable(True)
+        self.ollama_model_combo.addItems(["qwen2.5:1.5b", "qwen2.5:0.5b", "llama3.2:1b", "gemma2:2b"])
+
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.ollama_model_combo, 1)
+        self.refresh_models_btn = theme.make_button("Refresh Models", "secondary")
+        self.refresh_models_btn.clicked.connect(self._refresh_ollama_models)
+        model_row.addWidget(self.refresh_models_btn)
+
+        self.test_ai_btn = theme.make_button("Test Connection", "secondary")
+        self.test_ai_btn.clicked.connect(self._test_ollama_connection)
+        model_row.addWidget(self.test_ai_btn)
+
+        form.addRow("Assistant Mode", self.ai_mode_combo)
+        form.addRow("Ollama URL", self.ollama_url_input)
+        form.addRow("Ollama Model", model_row)
+        v.addLayout(form)
+
+        self.ai_status_label = QLabel("")
+        self.ai_status_label.setObjectName("hintLabel")
+        self.ai_status_label.setWordWrap(True)
+        v.addWidget(self.ai_status_label)
+        return card
+
+    def _refresh_ollama_models(self):
+        url = self.ollama_url_input.text().strip() or "http://localhost:11434"
+        current = self.ollama_model_combo.currentText().strip()
+        try:
+            models = local_llm_service.list_models(url)
+        except Exception as exc:
+            self.ai_status_label.setText(f"Could not fetch models: {exc}")
+            self.ai_status_label.setStyleSheet("color: #DC2626; font-size: 12px;")
+            return
+        if not models:
+            self.ai_status_label.setText("Ollama responded, but no models are installed yet.")
+            self.ai_status_label.setStyleSheet("color: #92400E; font-size: 12px;")
+            return
+        self.ollama_model_combo.clear()
+        self.ollama_model_combo.addItems(models)
+        if current and current in models:
+            self.ollama_model_combo.setCurrentText(current)
+        self.ai_status_label.setText(f"Found {len(models)} installed model(s).")
+        self.ai_status_label.setStyleSheet("color: #166534; font-size: 12px;")
+
+    def _test_ollama_connection(self):
+        url = self.ollama_url_input.text().strip() or "http://localhost:11434"
+        model = self.ollama_model_combo.currentText().strip()
+        ok, msg = local_llm_service.test_connection(url, model)
+        self.ai_status_label.setText(msg)
+        color = "#166534" if ok else "#DC2626"
+        self.ai_status_label.setStyleSheet(f"color: {color}; font-size: 12px;")
+
     # -- Data --------------------------------------------------------------
     def refresh(self):
         try:
@@ -174,11 +270,23 @@ class SettingsPage(QWidget):
         except (ValueError, TypeError):
             retention = 14
         self.retention_input.setValue(max(1, min(365, retention)))
+        ai_mode = str(settings.get("ai_mode", "offline") or "offline").strip().lower()
+        idx = self.ai_mode_combo.findData(ai_mode)
+        self.ai_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.ollama_url_input.setText(
+            settings.get("ollama_url", config.DEFAULT_SETTINGS["ollama_url"])
+        )
+        self.ollama_model_combo.setCurrentText(
+            settings.get("ollama_model", config.DEFAULT_SETTINGS["ollama_model"])
+        )
         self.backup_info.setText(backup_text)
 
     def _save_settings(self):
         auto_backup_val = "1" if self.auto_backup_checkbox.isChecked() else "0"
         retention_val = str(self.retention_input.value())
+        ai_mode_val = str(self.ai_mode_combo.currentData() or "offline")
+        ollama_url_val = self.ollama_url_input.text().strip() or config.DEFAULT_SETTINGS["ollama_url"]
+        ollama_model_val = self.ollama_model_combo.currentText().strip()
         try:
             utils.set_setting("school_name", self.school_input.text().strip())
             utils.set_setting("library_name", self.library_input.text().strip())
@@ -187,6 +295,9 @@ class SettingsPage(QWidget):
             utils.set_setting("export_path", self.export_path_input.text().strip())
             utils.set_setting("auto_backup_on_exit", auto_backup_val)
             utils.set_setting("backup_retention_count", retention_val)
+            utils.set_setting("ai_mode", ai_mode_val)
+            utils.set_setting("ollama_url", ollama_url_val)
+            utils.set_setting("ollama_model", ollama_model_val)
         except database.DatabaseError as exc:
             theme.show_error(self, f"Unable to save settings: {exc}")
             return
@@ -198,6 +309,9 @@ class SettingsPage(QWidget):
             "export_path": self.export_path_input.text().strip(),
             "auto_backup_on_exit": auto_backup_val,
             "backup_retention_count": retention_val,
+            "ai_mode": ai_mode_val,
+            "ollama_url": ollama_url_val,
+            "ollama_model": ollama_model_val,
         }
         self.settings_updated.emit(updated)
         theme.show_success(self, "Settings saved and applied successfully.")

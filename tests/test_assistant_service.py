@@ -768,3 +768,41 @@ def test_manglish_confirmed_write_staging(fresh_db, sample_book, sample_student)
     assert ast.pending_action.fields["name"] == "Kiran"
     assert ast.pending_action.fields["class_name"] == "9"
     assert ast.pending_action.fields["division"] == "A"
+
+
+def test_power_analytics_and_suggestions(fresh_db, sample_student):
+    from services import issue_service
+
+    b1 = book_service.add_book(
+        {"title": "Physics Vol 1", "author": "H.C. Verma", "category": "Science", "total_quantity": 2, "price": 400.0}
+    )
+    book_service.add_book(
+        {"title": "Unused Classic", "author": "H.C. Verma", "category": "Science", "total_quantity": 3, "price": 200.0}
+    )
+    book_service.add_book(
+        {"title": "Zero Copy", "author": "Anon", "category": "Ref", "total_quantity": 0, "price": 100.0}
+    )
+    issue_service.issue_book(sample_student["id"], b1, "2020-01-01", "2020-01-08")
+
+    health = assistant_service.handle_query("library health")
+    assert "overdue" in health.reply.lower()
+    assert "never borrowed" in health.reply.lower()
+    assert len(health.suggestions) >= 2
+
+    comp = assistant_service.handle_query("class comparison")
+    assert len(comp.rows) == 1
+    assert comp.rows[0]["class_name"] == "10"
+    assert comp.rows[0]["total_borrows"] == 1
+
+    never = assistant_service.handle_query("never borrowed books")
+    assert any(r["title"] == "Unused Classic" for r in never.rows)
+    assert not any(r["title"] == "Physics Vol 1" for r in never.rows)
+
+    val = assistant_service.handle_query("library value")
+    assert "1,400.00" in val.reply  # 2*400 + 3*200 + 0*100
+
+    by_auth = assistant_service.handle_query("books by H.C. Verma")
+    assert len(by_auth.rows) == 2
+
+    hi = assistant_service.handle_query("hi")
+    assert len(hi.suggestions) >= 2

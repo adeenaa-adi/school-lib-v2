@@ -307,6 +307,48 @@ _INTENT_EXAMPLES: dict[str, list[str]] = {
         "student add cheyyu", "student register cheyyu STU088 Dev class 10 A",
         "add student STU021 Sneha class 6 C",
     ],
+    "library_health": [
+        "library health", "library health check", "health check", "audit library",
+        "check library problems", "library status check", "any problems in library",
+        "library issue report", "system health check", "library audit",
+        "library health kanikku", "libraryil enthenkilum problem undo",
+        "library check cheyyu", "ella issues kanikku", "health report tharu",
+        "library condition engane und", "check overdue and low stock",
+    ],
+    "class_comparison": [
+        "class comparison", "compare classes", "class wise stats",
+        "classwise comparison", "which class reads the most",
+        "which class borrows the most", "which class has most overdue",
+        "compare reading by class", "class wise reading report",
+        "ethu class aanu kooduthal vayikkunnathu", "class comparison kanikku",
+        "class thirichu kanakku", "ella class compare cheyyu",
+        "which class is best reader", "class wise borrowing stats",
+    ],
+    "never_borrowed": [
+        "never borrowed", "never borrowed books", "never issued books",
+        "unused books", "unread books", "books with zero issues",
+        "books nobody borrowed", "zero borrow books", "unborrowed books",
+        "aarum edukatha books", "ithuvare aarum vayikkatha books",
+        "never borrowed kanikku", "unused books list", "zero issue books",
+        "orikkalum edukatha books", "books never taken",
+    ],
+    "library_value": [
+        "library value", "total value", "catalog value", "inventory value",
+        "how much is the library worth", "total worth of books",
+        "books worth", "total price of all books", "asset value of library",
+        "library motham vila ethra", "ella bookinteyum motham vila",
+        "catalog value kanikku", "library worth ethra aanu",
+        "total catalog cost", "total book value by category",
+    ],
+    "books_by_author": [
+        "books by R.D. Sharma", "books by H.C. Verma", "books by Jane Austen",
+        "books written by Paulo Coelho", "find books by Eric Matthes",
+        "list books by Harper Lee", "author R.D. Sharma books",
+        "show books by Nehru", "books of author Verma",
+        "verma ezhuthiya books", "sharma ezhuthiya books kanikku",
+        "kalam ezhuthiya books", "author books kanikku",
+        "books written by Orwell", "show author Harper Lee",
+    ],
 }
 
 
@@ -620,6 +662,51 @@ def _augmented_examples() -> list[tuple[str, str]]:
         "promotion engane cheyyum",
         "need help with app",
         "help me use assistant",
+    ], 24)
+
+    add_samples("library_health", [
+        "library health check",
+        "library health report",
+        "audit library",
+        "check library problems",
+        "library health kanikku",
+        "library check cheyyu",
+    ], 24)
+
+    add_samples("class_comparison", [
+        "class comparison",
+        "compare classes",
+        "which class reads the most",
+        "class wise stats",
+        "class comparison kanikku",
+        "ethu class aanu kooduthal vayikkunnathu",
+    ], 24)
+
+    add_samples("never_borrowed", [
+        "never borrowed books",
+        "never issued books",
+        "unused books",
+        "unread books",
+        "aarum edukatha books",
+        "orikkalum edukatha books",
+    ], 24)
+
+    add_samples("library_value", [
+        "library value",
+        "total catalog value",
+        "inventory value",
+        "total worth of books",
+        "library motham vila ethra",
+        "ella bookinteyum motham vila",
+    ], 24)
+
+    add_samples("books_by_author", [
+        "books by {student}",
+        "books written by {student}",
+        "show books by {student}",
+        "author {student} books",
+        "{student} ezhuthiya books",
+        "{student} ezhuthiya books kanikku",
     ], 24)
 
     return out

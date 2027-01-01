@@ -140,4 +140,7 @@ VALUES
 ('backup_path', 'backups'),
 ('export_path', 'exports'),
 ('auto_backup_on_exit', '1'),
-('backup_retention_count', '14');
+('backup_retention_count', '14'),
+('ai_mode', 'offline'),
+('ollama_url', 'http://localhost:11434'),
+('ollama_model', 'qwen2.5:1.5b');

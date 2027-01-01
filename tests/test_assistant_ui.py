@@ -104,3 +104,32 @@ def test_drawer_preserves_context_across_turns_and_resets_on_clear(
 
     drawer.clear_chat()
     assert drawer._context.last_student is None
+
+
+def test_drawer_mode_badge_and_settings_ai_persistence(
+    qt_app, fresh_db, sample_book, sample_student, monkeypatch
+):
+    from app import utils
+    from ui import theme
+    from ui.assistant_drawer import AssistantDrawer
+    from ui.settings_page import SettingsPage
+
+    monkeypatch.setattr(theme, "show_success", lambda *a, **kw: None)
+
+    fake_window = _FakeMainWindow()
+    drawer = AssistantDrawer(fake_window)
+    assert "offline" in drawer.mode_badge.text().lower()
+
+    sp = SettingsPage(fake_window)
+    sp.refresh()
+    idx = sp.ai_mode_combo.findData("ollama")
+    sp.ai_mode_combo.setCurrentIndex(idx)
+    sp.ollama_url_input.setText("http://127.0.0.1:11434")
+    sp.ollama_model_combo.setCurrentText("qwen2.5:0.5b")
+    sp._save_settings()
+
+    assert utils.get_setting("ai_mode") == "ollama"
+    assert utils.get_setting("ollama_model") == "qwen2.5:0.5b"
+
+    drawer.refresh_mode_badge()
+    assert "qwen2.5:0.5b" in drawer.mode_badge.text()

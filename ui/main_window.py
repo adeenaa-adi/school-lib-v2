@@ -337,6 +337,8 @@ class MainWindow(QMainWindow):
 
         backup_service.set_backup_folder(settings.get("backup_path", ""))
         excel_service.set_export_folder(settings.get("export_path", ""))
+        if hasattr(self, "assistant_drawer"):
+            self.assistant_drawer.refresh_mode_badge()
         self.refresh_all()
 
     def closeEvent(self, event):

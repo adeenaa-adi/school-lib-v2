@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 
 from app import config, database, utils
-from services import ServiceError, book_service, issue_service, nlu_model, report_service, student_service
+from services import ServiceError, backup_service, book_service, issue_service, nlu_model, report_service, student_service
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -24,7 +24,7 @@ MAX_PREVIEW_ROWS = 15
 MAX_CHOICES = 6
 DEFAULT_LOW_STOCK = 2
 
-_CODE_RE = re.compile(r"^[A-Za-z]{2,}\d+$|^[A-Za-z]+-\d+$")
+_CODE_RE = re.compile(r"^[A-Za-z]+\d+$|^[A-Za-z]+-\d+$")
 _QUOTED_RE = re.compile(r"""(['"])(.*?)\1""")
 
 _DOMAIN_VOCAB = frozenset({
@@ -137,6 +137,7 @@ class ConversationContext:
     last_division: str | None = None
     last_rows: list[dict] = field(default_factory=list)
     last_row_kind: str | None = None  # "issue" | "book" | "student"
+    chat_history: list[dict] = field(default_factory=list)
 
     def reset(self) -> None:
         self.last_intent = None
@@ -146,6 +147,7 @@ class ConversationContext:
         self.last_division = None
         self.last_rows = []
         self.last_row_kind = None
+        self.chat_history = []
 
 
 @dataclass
@@ -160,6 +162,7 @@ class AssistantResponse:
     export_rows: list[dict] = field(default_factory=list)
     nav_target: tuple[int, str] | None = None
     choices: list[ActionChoice] = field(default_factory=list)
+    suggestions: list[ActionChoice] = field(default_factory=list)
     pending_action: PendingAction | None = None
     ok: bool = True
 
@@ -187,7 +190,7 @@ def normalize_query(text: str) -> str:
     tokens = working.split()
     normalized: list[str] = []
 
-    for raw_tok in tokens:
+    for tok_idx, raw_tok in enumerate(tokens):
         if raw_tok.startswith("__QUOTED_") and raw_tok.endswith("__"):
             normalized.append(raw_tok)
             continue
@@ -215,7 +218,11 @@ def normalize_query(text: str) -> str:
             normalized.append(low)
             continue
 
-        if len(low) >= 4 and low.isalpha():
+        # Capitalised words later in the sentence (or in a Title Case run)
+        # are book titles or names: never "correct" them into commands.
+        next_cap = tok_idx + 1 < len(tokens) and tokens[tok_idx + 1][:1].isupper()
+        title_like = core[0].isupper() and (tok_idx > 0 or next_cap)
+        if len(low) >= 4 and low.isalpha() and not title_like:
             matches = difflib.get_close_matches(low, _DOMAIN_VOCAB, n=1, cutoff=0.78)
             if matches:
                 normalized.append(matches[0])
@@ -411,8 +418,13 @@ def _check_safety_block(norm_text: str) -> AssistantResponse | None:
 
     unquoted_norm = re.sub(r"['\"]", "", norm_text).lower()
     tokens = unquoted_norm.split()
+    if re.search(r"\byear\s*-?\s*end\s+(?:promotion|rollover)\b", unquoted_norm):
+        msg, target = _DESTRUCTIVE_VERBS["promotion"]
+        return AssistantResponse(reply=msg, nav_target=target)
+    # Only a leading command word is destructive; a title such as
+    # "issue The Graduate to STU001" must not trip the guard.
     for verb, (msg, target) in _DESTRUCTIVE_VERBS.items():
-        if verb in tokens:
+        if verb in tokens[:2]:
             if verb in ("delete", "remove"):
                 if "student" in tokens or "students" in tokens or any(_CODE_RE.match(t) for t in tokens):
                     target = (2, "Open Students")
@@ -590,8 +602,8 @@ def _scope_label(class_name: str | None, division: str | None, student_code: str
     return (" " + " ".join(parts)) if parts else ""
 
 
-def _handle_overdue_notice(norm_text: str) -> AssistantResponse:
-    class_name, division = _extract_class_division(norm_text)
+def _handle_overdue_notice(norm_text: str, parsed: tuple | None = None) -> AssistantResponse:
+    class_name, division = parsed if parsed is not None else _extract_class_division(norm_text)
     code = _extract_student_code(norm_text)
     rows = _query_issues_filtered(
         overdue_only=True, class_name=class_name, division=division, student_query=code
@@ -651,8 +663,8 @@ def _handle_overdue_notice(norm_text: str) -> AssistantResponse:
     )
 
 
-def _handle_overdue(norm_text: str) -> AssistantResponse:
-    class_name, division = _extract_class_division(norm_text)
+def _handle_overdue(norm_text: str, parsed: tuple | None = None) -> AssistantResponse:
+    class_name, division = parsed if parsed is not None else _extract_class_division(norm_text)
     code = _extract_student_code(norm_text)
     rows = _query_issues_filtered(
         overdue_only=True, class_name=class_name, division=division, student_query=code
@@ -685,11 +697,15 @@ def _handle_overdue(norm_text: str) -> AssistantResponse:
             for r in rows
         ],
         nav_target=(4, "Open Return Book"),
+        suggestions=[
+            ActionChoice(label="Draft Notice", query_override="draft notice for them"),
+            ActionChoice(label="Return 1st", query_override="return the first one"),
+        ],
     )
 
 
-def _handle_pending(norm_text: str) -> AssistantResponse:
-    class_name, division = _extract_class_division(norm_text)
+def _handle_pending(norm_text: str, parsed: tuple | None = None) -> AssistantResponse:
+    class_name, division = parsed if parsed is not None else _extract_class_division(norm_text)
     code = _extract_student_code(norm_text)
     rows = _query_issues_filtered(
         overdue_only=False, class_name=class_name, division=division, student_query=code
@@ -854,7 +870,15 @@ def _handle_summary() -> AssistantResponse:
         f"• Today: {today_issued} issued, {today_returned} returned\n"
         f"• Last 7 Days: {week_issued} issued, {week_returned} returned"
     )
-    return AssistantResponse(reply=reply, nav_target=(0, "Open Dashboard"))
+    return AssistantResponse(
+        reply=reply,
+        nav_target=(0, "Open Dashboard"),
+        suggestions=[
+            ActionChoice(label="Library Health", query_override="library health"),
+            ActionChoice(label="Overdue Books", query_override="overdue books"),
+            ActionChoice(label="Class Comparison", query_override="class comparison"),
+        ],
+    )
 
 
 def _handle_most_issued() -> AssistantResponse:
@@ -1019,47 +1043,6 @@ def _handle_help(norm_text: str) -> AssistantResponse:
             "• add book / add student\n"
             "Shortcut: Ctrl+K toggles this drawer; Esc closes it."
         )
-    )
-
-
-def _handle_book_search(raw_text: str, norm_text: str) -> AssistantResponse:
-    cleaned = re.sub(
-        r"\b(?:do|we|have|any|find|search|show|list|books|book|available|copies|copy|by|the|for|about|in|on)\b",
-        " ",
-        norm_text,
-    )
-    term = " ".join(cleaned.split()).strip(" ?.,'\"")
-    if not term:
-        term = raw_text.strip()
-
-    books = resolve_books(term, active_only=True, available_only=False, limit=100)
-    if not books:
-        return AssistantResponse(
-            reply=f"No books found matching '{term}'. Try searching by title, author, or subject.",
-            nav_target=(1, "Open Books"),
-        )
-    extra = f" (showing first {MAX_PREVIEW_ROWS})" if len(books) > MAX_PREVIEW_ROWS else ""
-    return AssistantResponse(
-        reply=f"Found {len(books)} book(s) matching '{term}'{extra}:",
-        rows=books[:MAX_PREVIEW_ROWS],
-        columns=["Title", "Author", "Category", "Avail"],
-        row_keys=["title", "author", "category", "available_quantity"],
-        export_title=f"Books - {term}",
-        export_columns=["ID", "Title", "Author", "Category", "Total Qty", "Available Qty", "Stock No", "Price"],
-        export_rows=[
-            {
-                "id": b.get("id"),
-                "title": b.get("title"),
-                "author": b.get("author"),
-                "category": b.get("category"),
-                "total_quantity": b.get("total_quantity", 0),
-                "available_quantity": b.get("available_quantity", 0),
-                "stock_no": b.get("stock_no") or "",
-                "price": b.get("price", 0.0),
-            }
-            for b in books
-        ],
-        nav_target=(1, "Open Books"),
     )
 
 
@@ -1463,18 +1446,31 @@ def _extract_ordinal_index(text: str) -> int | None:
 
 
 def _resolve_context_references(raw: str, ctx: ConversationContext) -> str:
-    """Expand pronouns like 'him'/'his'/'her'/'it'/'this book' using context."""
+    """Expand pronouns like 'to him'/'his book'/'issue it' using context.
+
+    Only reference slots are replaced so titles such as "Her Story" or "IT"
+    stay intact, and replacements are literal (titles may contain backslashes).
+    """
     text = raw
     if ctx.last_student and ctx.last_student.get("student_code"):
         code = ctx.last_student["student_code"]
-        text = re.sub(r"\b(?:this|that)\s+student\b", code, text, flags=re.IGNORECASE)
-        text = re.sub(r"\bhis\s+book\b", f"{code} book", text, flags=re.IGNORECASE)
-        text = re.sub(r"\bher\s+book\b", f"{code} book", text, flags=re.IGNORECASE)
-        text = re.sub(r"\b(?:him|her|he|she)\b", code, text, flags=re.IGNORECASE)
+        text = re.sub(r"\b(?:this|that)\s+student\b", lambda _: code, text, flags=re.IGNORECASE)
+        text = re.sub(r"\b(?:his|her)\s+book\b", lambda _: f"{code} book", text, flags=re.IGNORECASE)
+        text = re.sub(
+            r"\b(to|for|with)\s+(?:him|her)\b",
+            lambda m: f"{m.group(1)} {code}", text, flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r"\b(?:he|she)\s+(?=(?:has|have|is|was|borrowed|took|wants?|needs?|returned|returning)\b)",
+            lambda _: f"{code} ", text, flags=re.IGNORECASE,
+        )
     if ctx.last_book and ctx.last_book.get("title"):
         title = ctx.last_book["title"]
-        text = re.sub(r"\b(?:this|that)\s+book\b", title, text, flags=re.IGNORECASE)
-        text = re.sub(r"\bit\b", title, text, flags=re.IGNORECASE)
+        text = re.sub(r"\b(?:this|that)\s+book\b", lambda _: title, text, flags=re.IGNORECASE)
+        text = re.sub(
+            r"\b((?i:issue|lend|give)\s+)it\b",
+            lambda m: m.group(1) + title, text,
+        )
     return text
 
 
@@ -1491,9 +1487,14 @@ def _handle_greeting() -> AssistantResponse:
     return AssistantResponse(
         reply=(
             f"Hi! {pulse}\n"
-            "Ask me anything in plain English — e.g. 'who hasn't returned books?', "
-            "'is Mathematics available?', 'Rahul wants Python', or just type a name/ID."
-        )
+            "Ask me anything in plain English or Manglish — e.g. 'who hasn't returned books?', "
+            "'10th class overdue ethra und', 'rahulinu mathematics kodukku', or just type a name/ID."
+        ),
+        suggestions=[
+            ActionChoice(label="Library Health", query_override="library health"),
+            ActionChoice(label="Overdue Books", query_override="overdue books"),
+            ActionChoice(label="Top Readers", query_override="top readers"),
+        ],
     )
 
 
@@ -1640,11 +1641,11 @@ def _handle_date_circulation(norm_text: str, ctx: ConversationContext) -> Assist
         label = "due this week"
         sql = "bi.status = 'ISSUED' AND bi.due_date >= ? AND bi.due_date <= ?"
         params = (today_s, week_ahead_s)
-    elif re.search(r"\breturned\s+yesterday\b|\binnale\s+thirichu\s+thanna\b", norm_text):
+    elif re.search(r"\breturned(?:\s+\w+)?\s+yesterday\b|\binnale\s+thirichu\s+thanna\b", norm_text):
         label = "returned yesterday"
         sql = "bi.status = 'RETURNED' AND bi.return_date = ?"
         params = (yesterday_s,)
-    elif re.search(r"\breturned\s+today\b|\binnu\s+thirichu\s+thanna\b", norm_text):
+    elif re.search(r"\breturned(?:\s+\w+)?\s+today\b|\binnu\s+thirichu\s+thanna\b", norm_text):
         label = "returned today"
         sql = "bi.status = 'RETURNED' AND bi.return_date = ?"
         params = (today_s,)
@@ -1927,6 +1928,243 @@ def _try_manglish_write_intent(raw: str) -> AssistantResponse | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Power Analytics Intents (Library Health, Class Comparison, Never Borrowed, Value, Author)
+# ---------------------------------------------------------------------------
+def _handle_library_health(ctx: ConversationContext) -> AssistantResponse:
+    today = utils.today_str()
+    try:
+        overdue_total = int(database.fetch_value(
+            "SELECT COUNT(*) FROM book_issues WHERE status = 'ISSUED' "
+            "AND due_date IS NOT NULL AND TRIM(due_date) != '' AND due_date < ?",
+            (today,), default=0,
+        ))
+        worst_cls_row = database.fetch_one(
+            "SELECT COALESCE(NULLIF(TRIM(s.class_name), ''), 'Unassigned') AS cls, COUNT(*) AS cnt "
+            "FROM book_issues bi JOIN students s ON s.id = bi.student_id "
+            "WHERE bi.status = 'ISSUED' AND bi.due_date IS NOT NULL "
+            "AND TRIM(bi.due_date) != '' AND bi.due_date < ? "
+            "GROUP BY cls ORDER BY cnt DESC LIMIT 1",
+            (today,),
+        )
+        out_of_stock = int(database.fetch_value(
+            "SELECT COUNT(*) FROM books WHERE status = 'ACTIVE' AND available_quantity = 0",
+            default=0,
+        ))
+        low_stock = int(database.fetch_value(
+            "SELECT COUNT(*) FROM books WHERE status = 'ACTIVE' AND available_quantity > 0 AND available_quantity <= ?",
+            (DEFAULT_LOW_STOCK,), default=0,
+        ))
+        never_borrowed = int(database.fetch_value(
+            "SELECT COUNT(*) FROM books b LEFT JOIN book_issues bi ON bi.book_id = b.id "
+            "WHERE b.status = 'ACTIVE' AND bi.id IS NULL",
+            default=0,
+        ))
+        inactive_holders = int(database.fetch_value(
+            "SELECT COUNT(DISTINCT s.id) FROM students s "
+            "JOIN book_issues bi ON bi.student_id = s.id "
+            "WHERE s.status = 'INACTIVE' AND bi.status = 'ISSUED'",
+            default=0,
+        ))
+        backup_info = backup_service.last_backup_display()
+    except database.DatabaseError:
+        overdue_total = out_of_stock = low_stock = never_borrowed = inactive_holders = 0
+        worst_cls_row = None
+        backup_info = "Unknown"
+
+    worst_line = (
+        f" (highest: Class {worst_cls_row['cls']} with {worst_cls_row['cnt']})"
+        if worst_cls_row is not None else ""
+    )
+    ctx.last_intent = "library_health"
+    reply = (
+        f"Library Health Check ({utils.format_display_date(today)})\n"
+        f"• Overdue Books: {overdue_total}{worst_line}\n"
+        f"• Out of Stock: {out_of_stock} | Low Stock (1–{DEFAULT_LOW_STOCK}): {low_stock}\n"
+        f"• Never Borrowed Books: {never_borrowed}\n"
+        f"• Inactive Students Holding Books: {inactive_holders}\n"
+        f"• Last Backup: {backup_info}"
+    )
+    suggestions = [
+        ActionChoice(label="Overdue Books", query_override="overdue books"),
+        ActionChoice(label="Low Stock", query_override="low stock books"),
+        ActionChoice(label="Never Borrowed", query_override="never borrowed books"),
+    ]
+    if overdue_total > 0:
+        suggestions.append(ActionChoice(label="Draft Notice", query_override="draft overdue notice"))
+    return AssistantResponse(
+        reply=reply,
+        nav_target=(0, "Open Dashboard"),
+        suggestions=suggestions,
+    )
+
+
+def _handle_class_comparison(ctx: ConversationContext) -> AssistantResponse:
+    today = utils.today_str()
+    try:
+        rows = [
+            dict(r) for r in database.fetch_all(
+                "SELECT COALESCE(NULLIF(TRIM(s.class_name), ''), 'Unassigned') AS class_name, "
+                "COUNT(DISTINCT CASE WHEN s.status = 'ACTIVE' THEN s.id END) AS students, "
+                "COUNT(bi.id) AS total_borrows, "
+                "SUM(CASE WHEN bi.status = 'ISSUED' THEN 1 ELSE 0 END) AS currently_issued, "
+                "SUM(CASE WHEN bi.status = 'ISSUED' AND bi.due_date IS NOT NULL "
+                "AND TRIM(bi.due_date) != '' AND bi.due_date < ? THEN 1 ELSE 0 END) AS overdue "
+                "FROM students s LEFT JOIN book_issues bi ON bi.student_id = s.id "
+                "GROUP BY class_name ORDER BY total_borrows DESC, class_name ASC",
+                (today,),
+            )
+        ]
+    except database.DatabaseError:
+        rows = []
+    ctx.last_intent = "class_comparison"
+    ctx.last_rows = rows
+    ctx.last_row_kind = "class"
+    if not rows:
+        return AssistantResponse(reply="No class data available yet.", nav_target=(2, "Open Students"))
+    return AssistantResponse(
+        reply=f"Class-wise reading & overdue comparison ({len(rows)} class(es)):",
+        rows=rows[:MAX_PREVIEW_ROWS],
+        columns=["Class", "Students", "Borrows", "Issued", "Overdue"],
+        row_keys=["class_name", "students", "total_borrows", "currently_issued", "overdue"],
+        export_title="Class Comparison",
+        export_columns=["Class", "Active Students", "Total Borrows", "Currently Issued", "Overdue"],
+        export_rows=rows,
+        nav_target=(2, "Open Students"),
+        suggestions=[
+            ActionChoice(label="Top Readers", query_override="top readers"),
+            ActionChoice(label="Library Health", query_override="library health"),
+        ],
+    )
+
+
+def _handle_never_borrowed(ctx: ConversationContext) -> AssistantResponse:
+    try:
+        rows = [
+            dict(r) for r in database.fetch_all(
+                "SELECT b.id, b.title, b.author, b.category, b.total_quantity, b.available_quantity "
+                "FROM books b LEFT JOIN book_issues bi ON bi.book_id = b.id "
+                "WHERE b.status = 'ACTIVE' AND bi.id IS NULL "
+                "ORDER BY b.title ASC"
+            )
+        ]
+    except database.DatabaseError:
+        rows = []
+    ctx.last_intent = "never_borrowed"
+    ctx.last_rows = rows
+    ctx.last_row_kind = "book"
+    if not rows:
+        return AssistantResponse(
+            reply="Every active book in the library has been borrowed at least once!",
+            nav_target=(1, "Open Books"),
+        )
+    extra = f" (showing first {MAX_PREVIEW_ROWS})" if len(rows) > MAX_PREVIEW_ROWS else ""
+    return AssistantResponse(
+        reply=f"Found {len(rows)} active book(s) that have never been borrowed{extra}:",
+        rows=rows[:MAX_PREVIEW_ROWS],
+        columns=["Title", "Author", "Category", "Total"],
+        row_keys=["title", "author", "category", "total_quantity"],
+        export_title="Never Borrowed Books",
+        export_columns=["ID", "Title", "Author", "Category", "Total Qty", "Available Qty"],
+        export_rows=rows,
+        nav_target=(1, "Open Books"),
+    )
+
+
+def _handle_library_value() -> AssistantResponse:
+    try:
+        totals = database.fetch_one(
+            "SELECT COUNT(*) AS titles, COALESCE(SUM(total_quantity), 0) AS copies, "
+            "COALESCE(SUM(total_quantity * price), 0.0) AS total_value "
+            "FROM books WHERE status = 'ACTIVE'"
+        )
+        cat_rows = [
+            dict(r) for r in database.fetch_all(
+                "SELECT COALESCE(NULLIF(TRIM(category), ''), 'Uncategorized') AS category, "
+                "COUNT(*) AS titles, COALESCE(SUM(total_quantity), 0) AS copies, "
+                "ROUND(COALESCE(SUM(total_quantity * price), 0.0), 2) AS value "
+                "FROM books WHERE status = 'ACTIVE' "
+                "GROUP BY category ORDER BY value DESC, category ASC"
+            )
+        ]
+    except database.DatabaseError:
+        totals = None
+        cat_rows = []
+    if totals is None or int(totals["titles"]) == 0:
+        return AssistantResponse(reply="No active books in catalog yet.", nav_target=(1, "Open Books"))
+    total_val = float(totals["total_value"] or 0.0)
+    top_cat = f"\nTop category by value: {cat_rows[0]['category']} (₹{float(cat_rows[0]['value']):,.2f})." if cat_rows else ""
+    return AssistantResponse(
+        reply=(
+            f"Estimated Library Catalog Value: ₹{total_val:,.2f}\n"
+            f"• Active Titles: {int(totals['titles'])} | Total Copies: {int(totals['copies'])}{top_cat}"
+        ),
+        rows=cat_rows[:MAX_PREVIEW_ROWS],
+        columns=["Category", "Titles", "Copies", "Value (₹)"],
+        row_keys=["category", "titles", "copies", "value"],
+        export_title="Library Value by Category",
+        export_columns=["Category", "Titles", "Copies", "Value"],
+        export_rows=cat_rows,
+        nav_target=(1, "Open Books"),
+    )
+
+
+def _handle_books_by_author(raw_text: str, norm_text: str, ctx: ConversationContext) -> AssistantResponse:
+    m = re.search(r"\b(?:books?\s+)?by\s+(.+?)\s*[?.!]*$", raw_text, re.IGNORECASE)
+    author = m.group(1).strip(" ?.,'\"") if m else re.sub(
+        r"\b(?:books?|author|written|find|show|list|of|all|by)\b", " ", norm_text
+    ).strip()
+    author = _clean_manglish_entity(author)
+    if not author:
+        return AssistantResponse(reply="Tell me an author name, e.g. 'books by R.D. Sharma'.")
+    try:
+        like = utils.like_pattern(author)
+        rows = [
+            dict(r) for r in database.fetch_all(
+                "SELECT id, title, author, category, total_quantity, available_quantity, stock_no, price "
+                "FROM books WHERE status = 'ACTIVE' AND COALESCE(author, '') LIKE ? ESCAPE '\\' "
+                "ORDER BY title ASC",
+                (like,),
+            )
+        ]
+    except database.DatabaseError:
+        rows = []
+    if not rows:
+        rows = [
+            {
+                "id": b.get("id"),
+                "title": b.get("title"),
+                "author": b.get("author"),
+                "category": b.get("category"),
+                "total_quantity": b.get("total_quantity", 0),
+                "available_quantity": b.get("available_quantity", 0),
+                "stock_no": b.get("stock_no") or "",
+                "price": b.get("price", 0.0),
+            }
+            for b in resolve_books(author, active_only=True, limit=30)
+        ]
+    if not rows:
+        return AssistantResponse(
+            reply=f"No books found by author '{author}'.",
+            nav_target=(1, "Open Books"),
+        )
+    if len(rows) == 1:
+        ctx.last_book = rows[0]
+    ctx.last_intent = "books_by_author"
+    ctx.last_rows = rows
+    ctx.last_row_kind = "book"
+    return AssistantResponse(
+        reply=f"Found {len(rows)} book(s) by '{author}':",
+        rows=rows[:MAX_PREVIEW_ROWS],
+        columns=["Title", "Author", "Category", "Avail"],
+        row_keys=["title", "author", "category", "available_quantity"],
+        export_title=f"Books by {author}",
+        export_columns=["ID", "Title", "Author", "Category", "Total Qty", "Available Qty", "Stock No", "Price"],
+        export_rows=rows,
+        nav_target=(1, "Open Books"),
+    )
+
+
 def _dispatch_nlu_intent(
     intent: str, resolved_raw: str, norm: str, ctx: ConversationContext
 ) -> AssistantResponse | None:
@@ -1954,21 +2192,21 @@ def _dispatch_nlu_intent(
         ctx.last_intent = "overdue_notice"
         if cls:
             ctx.last_class, ctx.last_division = cls, div
-        res = _handle_overdue_notice(norm)
+        res = _handle_overdue_notice(norm, (cls, div))
         ctx.last_rows, ctx.last_row_kind = res.rows, "issue"
         return res
     if intent == "overdue":
         cls, div = _extract_class_division(resolved_raw)
         ctx.last_intent = "overdue"
         ctx.last_class, ctx.last_division = cls, div
-        res = _handle_overdue(norm)
+        res = _handle_overdue(norm, (cls, div))
         ctx.last_rows, ctx.last_row_kind = res.rows, "issue"
         return res
     if intent == "pending":
         cls, div = _extract_class_division(resolved_raw)
         ctx.last_intent = "pending"
         ctx.last_class, ctx.last_division = cls, div
-        res = _handle_pending(norm)
+        res = _handle_pending(norm, (cls, div))
         ctx.last_rows, ctx.last_row_kind = res.rows, "issue"
         return res
     if intent in ("due_date_query", "date_circulation"):
@@ -1994,6 +2232,14 @@ def _dispatch_nlu_intent(
     if intent == "student_list":
         return _handle_student_list(resolved_raw, norm, ctx)
     if intent == "student_lookup":
+        # "history books" / "world history" are about the History category,
+        # not a student's borrowing history: let the rule router handle them.
+        if (
+            "history" in norm.split()
+            and _extract_student_code(resolved_raw) is None
+            and not re.search(r"\bhistory\s+(?:of|for)\b|\b(?:student|borrowing|issue)\s+history\b", norm)
+        ):
+            return None
         res = _handle_student_lookup(resolved_raw, norm)
         code = _extract_student_code(resolved_raw)
         if code:
@@ -2016,6 +2262,20 @@ def _dispatch_nlu_intent(
         return res
     if intent == "recommendations":
         return _handle_recommendations(resolved_raw, norm)
+    if intent == "library_health":
+        return _handle_library_health(ctx)
+    if intent == "class_comparison":
+        return _handle_class_comparison(ctx)
+    if intent == "never_borrowed":
+        return _handle_never_borrowed(ctx)
+    if intent == "library_value":
+        return _handle_library_value()
+    if intent == "books_by_author":
+        # A bare name (e.g. "Sharma") may be a student or an author: let the
+        # universal lookup show both unless the user explicitly asked by author.
+        if not re.search(r"\b(?:by|author|ezhuthiya|written)\b", norm):
+            return None
+        return _handle_books_by_author(resolved_raw, norm, ctx)
     if intent == "issue_book":
         ml = _try_manglish_write_intent(resolved_raw)
         return ml if ml is not None else _handle_issue_intent(resolved_raw)
@@ -2180,6 +2440,40 @@ def _handle_universal_lookup(raw_text: str, norm_text: str, ctx: ConversationCon
     )
 
 
+def _handle_category_books(norm_text: str) -> AssistantResponse | None:
+    """"books in Fiction category" -> books of that category, else None."""
+    try:
+        cats = [
+            r[0] for r in database.fetch_all(
+                "SELECT DISTINCT TRIM(category) FROM books "
+                "WHERE status = 'ACTIVE' AND TRIM(COALESCE(category, '')) != ''"
+            )
+        ]
+    except database.DatabaseError:
+        return None
+    match = next(
+        (c for c in sorted(cats, key=len, reverse=True)
+         if re.search(rf"\b{re.escape(c.lower())}\b", norm_text)),
+        None,
+    )
+    if match is None:
+        return None
+    try:
+        books = [
+            b for b in book_service.get_books(search=match, status=config.STATUS_ACTIVE)
+            if (b.get("category") or "").strip().lower() == match.lower()
+        ]
+    except ServiceError:
+        return None
+    return AssistantResponse(
+        reply=f"Found {len(books)} book(s) in category '{match}':",
+        rows=books[:MAX_PREVIEW_ROWS],
+        columns=["Title", "Author", "Avail"],
+        row_keys=["title", "author", "available_quantity"],
+        nav_target=(1, "Open Books"),
+    )
+
+
 def handle_query(text: str, context: ConversationContext | None = None) -> AssistantResponse:
     """Process a natural-language query or command and return a response."""
     raw = (text or "").strip()
@@ -2310,7 +2604,7 @@ def handle_query(text: str, context: ConversationContext | None = None) -> Assis
         ctx.last_intent = "overdue_notice"
         if cls:
             ctx.last_class, ctx.last_division = cls, div
-        res = _handle_overdue_notice(norm)
+        res = _handle_overdue_notice(norm, (cls, div))
         ctx.last_rows = res.rows
         ctx.last_row_kind = "issue"
         return res
@@ -2319,7 +2613,7 @@ def handle_query(text: str, context: ConversationContext | None = None) -> Assis
         cls, div = _extract_class_division(resolved_raw)
         ctx.last_intent = "overdue"
         ctx.last_class, ctx.last_division = cls, div
-        res = _handle_overdue(norm)
+        res = _handle_overdue(norm, (cls, div))
         ctx.last_rows = res.rows
         ctx.last_row_kind = "issue"
         return res
@@ -2332,7 +2626,7 @@ def handle_query(text: str, context: ConversationContext | None = None) -> Assis
         cls, div = _extract_class_division(resolved_raw)
         ctx.last_intent = "pending"
         ctx.last_class, ctx.last_division = cls, div
-        res = _handle_pending(norm)
+        res = _handle_pending(norm, (cls, div))
         ctx.last_rows = res.rows
         ctx.last_row_kind = "issue"
         return res
@@ -2346,13 +2640,23 @@ def handle_query(text: str, context: ConversationContext | None = None) -> Assis
     if re.search(r"\bwho\s+(?:has|have|borrowed|took|holds|is\s+reading)\b", norm):
         return _handle_who_has_book(resolved_raw, norm, ctx)
 
-    # Top readers.
+    # Top readers & new power analytics shortcuts.
+    if any(p in norm for p in ("library health", "health check", "library checkup", "audit library")):
+        return _handle_library_health(ctx)
+    if any(p in norm for p in ("class comparison", "compare classes", "class wise", "classwise", "which class reads", "which class borrows")):
+        return _handle_class_comparison(ctx)
+    if any(p in norm for p in ("never borrowed", "never issued", "unused books", "unread books", "zero issues")):
+        return _handle_never_borrowed(ctx)
+    if any(p in norm for p in ("library value", "total value", "catalog value", "inventory value", "worth of library", "books worth")):
+        return _handle_library_value()
+    if re.search(r"\bbooks?\s+(?:written\s+)?by\s+\w+", resolved_raw, re.IGNORECASE):
+        return _handle_books_by_author(resolved_raw, norm, ctx)
     if any(p in norm for p in ("top reader", "top readers", "who reads the most", "most active student", "best reader")):
         return _handle_top_readers(ctx)
 
     # Categories & inactive books.
     if "category" in tokens or "categories" in tokens:
-        return _handle_categories()
+        return _handle_category_books(norm) or _handle_categories()
     if "inactive" in tokens and ("book" in tokens or "books" in tokens):
         return _handle_inactive_books()
 
@@ -2367,7 +2671,7 @@ def handle_query(text: str, context: ConversationContext | None = None) -> Assis
     # Student lookup / history.
     if (
         ("what" in tokens and ("have" in tokens or "has" in tokens or "borrowed" in tokens))
-        or "history" in tokens
+        or re.search(r"\bhistory\s+(?:of|for)\b|\b(?:student|borrowing|issue)\s+history\b", norm)
         or ("student" in tokens and _extract_student_code(resolved_raw) is not None)
     ):
         res = _handle_student_lookup(resolved_raw, norm)
