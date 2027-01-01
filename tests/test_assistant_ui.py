@@ -1,0 +1,65 @@
+"""Offscreen Qt tests for AssistantDrawer and MainWindow integration."""
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtWidgets import QApplication
+
+from services import student_service
+
+
+@pytest.fixture(scope="module")
+def qt_app():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    yield app
+
+
+class _FakeMainWindow:
+    def __init__(self):
+        self.refresh_calls = 0
+        self.navigated = []
+
+    def refresh_all(self):
+        self.refresh_calls += 1
+
+    def navigate_to_page(self, index: int, search_text: str = None):
+        self.navigated.append((index, search_text))
+
+
+def test_drawer_quick_query_and_welcome(qt_app, fresh_db, sample_book, sample_student):
+    from ui.assistant_drawer import AssistantDrawer
+
+    fake_window = _FakeMainWindow()
+    drawer = AssistantDrawer(fake_window)
+    assert drawer.width() == 360
+    drawer.submit_query("summary")
+    assert drawer.input_box.text() == ""
+    assert drawer.message_count() >= 3  # welcome + user + assistant
+
+
+def test_drawer_confirmation_card_executes_and_handles_error_retry(
+    qt_app, fresh_db, sample_book, sample_student
+):
+    from ui.assistant_drawer import AssistantDrawer
+
+    fake_window = _FakeMainWindow()
+    drawer = AssistantDrawer(fake_window)
+    drawer.submit_query("add student STU001 Duplicate Name class 10 A")
+    card = drawer.last_confirmation_card()
+    assert card is not None
+
+    # Confirming duplicate STU001 fails inline and keeps Confirm enabled for retry.
+    card.confirm_btn.click()
+    assert card.confirm_btn.isEnabled()
+    assert "already exists" in card.status_label.text().lower()
+
+    # Fixing student_code on the card and clicking Confirm succeeds and refreshes MainWindow.
+    card.field_widgets["student_code"].setText("STU099")
+    card.confirm_btn.click()
+    assert not card.confirm_btn.isEnabled()
+    assert fake_window.refresh_calls >= 1
+    assert student_service.get_students("STU099")
