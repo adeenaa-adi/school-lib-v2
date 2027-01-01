@@ -264,12 +264,12 @@ def restore_database(backup_path: str) -> str:
             "Restore failed while replacing the database file."
         ) from exc
 
-    _remove_wal_sidecars(strict=True)
-
-    # 4) Make sure the restored database has the required schema/objects.
+    # 4) Drop stale sidecars and make sure the restored database has the
+    #    required schema/objects. Any failure rolls back from the safety copy.
     try:
+        _remove_wal_sidecars(strict=True)
         database.initialize_database()
-    except database.DatabaseError as exc:
+    except (database.DatabaseError, ServiceError) as exc:
         # Try to roll back from the safety backup.
         if safety_path and os.path.exists(safety_path):
             database.close_connections()

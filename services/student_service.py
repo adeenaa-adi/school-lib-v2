@@ -22,7 +22,7 @@ def get_students(search: str = "", status: str = None, class_name: str = None,
         params.append(status)
 
     if class_name:
-        clauses.append("s.class_name = ?")
+        clauses.append("LOWER(TRIM(COALESCE(s.class_name, ''))) = LOWER(TRIM(?))")
         params.append(class_name)
 
     if division:

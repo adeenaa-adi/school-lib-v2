@@ -434,3 +434,105 @@ An offline desktop application for managing school library operations built with
 - **Locations:** `build_exe.bat`, `build_onefile.bat`, `school_library_management.spec`, `BUILD.md`
 - **Fix:** Activate `.venv` in `build_exe.bat`; scope `__pycache__`/`.pyc` cleanup to `app services ui tests`; add `"pandas"`, `"numpy"` to `excludes` in `school_library_management.spec`; update `BUILD.md` single-file section.
 - **Status:** Fixed & Verified
+
+
+
+---
+
+# Round 3 — Ponytail Audit (Assistant + Import/Restore)
+
+**Date:** 2027-01-02
+**Method:** Full read of app/services/ui, 275 non-slow tests (all passing before changes), plus live reproduction on a temporary database.
+**Assumed Load:** Same as above (single librarian, 10k books / 10k students / 50k issues).
+
+| # | Severity | Bug | Primary File(s) | Status |
+|---|---|---|---|---|
+| R3-1 | Must fix | Blank `Stock no` cells in Excel import erase existing stock numbers | `services/book_service.py` | Withdrawn — intentional (`test_blank_stock_no_clears_existing`: blank cell = clear) |
+| R3-2 | Must fix | Restore skips rollback when removing `-wal`/`-shm` fails | `services/backup_service.py` | Fixed & Verified |
+| R3-3 | Must fix | Assistant: "history books" treated as student lookup; titles with "Graduate"/"drop"/"remove" blocked | `services/assistant_service.py` | Fixed & Verified |
+| R3-4 | Must fix | Assistant typo-corrector rewrites title words ("The Novice" -> "notice") | `services/assistant_service.py` | Fixed & Verified |
+| R3-5 | Must fix | Assistant loses Division `A` when more words follow ("class 10 A books") | `services/assistant_service.py` | Fixed & Verified |
+| R3-6 | Must fix | Pronoun memory rewrites "Her Story"/"IT" and crashes on backslash titles | `services/assistant_service.py` | Fixed & Verified |
+| R3-7 | Must fix | `class_name` filter is case-sensitive ("lkg" vs "LKG") | `services/student_service.py` | Fixed & Verified |
+| R3-8 | Must fix | Assistant drawer does not catch DB errors; exports fetch rows on UI thread and leave window enabled | `ui/assistant_drawer.py`, `ui/books_page.py`, `ui/students_page.py`, `ui/reports_page.py` | Fixed & Verified |
+| R3-9 | Should fix | Untracked, unwired NLU model (`services/nlu_model.py`, `ml/`, `assets/assistant_model.json.gz`) is required by both PyInstaller specs | specs, `app/config.py` | Open — NLU is now being wired in by separate in-progress work; decide before release |
+| R3-10 | Should fix | Assistant: dead `_handle_book_search`; "books in Fiction category" lists all categories; "who returned books today" returns summary; single-letter IDs (`S001`) not parsed | `services/assistant_service.py` | Fixed & Verified (split into modules left open) |
+| R3-11 | Should fix | `report_students` / `report_most_issued_books` use `LIKE '%x%'` full scans despite FTS indexes | `services/report_service.py` | Open |
+| R3-12 | Should fix | Dead `make_badge` / `badge_in_cell` | `ui/theme.py` | Fixed & Verified |
+| R3-13 | Should fix | Assistant "return" loads every active issue and fuzzy-scans it on the GUI thread | `services/assistant_service.py` | Open |
+| R3-14 | Nice to have | Export-row dicts duplicated across assistant handlers | `services/assistant_service.py` | Open |
+
+## R3-1. Blank `Stock no` cells erase existing stock numbers — WITHDRAWN
+- The existing test `tests/test_excel_service.py::test_blank_stock_no_clears_existing` documents this as a deliberate rule (a present-but-blank column is how a librarian clears a stock number). The behaviour is left unchanged.
+- **Location:** `services/book_service.py:392-400` (`import_books_batch`)
+- **Root cause:** `has_stock` is true whenever the sheet has a stock column header. For an existing book, `stock_no` is only preserved when `has_stock` is false, so an empty cell writes `NULL`. `price` and `total_quantity` already keep the old value on blank cells.
+- **Concrete failure:** Book has `stock_no="STK-100"`; importing a row with `Stock no` blank gives `stock_no=None` (reproduced).
+- **Fix:** For existing books, keep the old `stock_no` when the cell is blank.
+- **Verification:** New test in `tests/test_book_service.py`.
+
+## R3-2. Restore skips rollback when WAL cleanup fails
+- **Location:** `services/backup_service.py:267-294`
+- **Root cause:** `_remove_wal_sidecars(strict=True)` sits outside the `try` that rolls back from the safety backup.
+- **Concrete failure:** Antivirus locks `library.db-wal`; restore raises `ServiceError` with the restored DB in place and a stale WAL beside it, which SQLite may replay onto the restored file.
+- **Fix:** Run the sidecar cleanup inside the same rollback-protected block and catch `ServiceError` too.
+- **Verification:** New test in `tests/test_backup_service.py` that makes sidecar removal fail and asserts the original data is back.
+
+## R3-3. Assistant safety filter and "history" routing are too broad
+- **Location:** `services/assistant_service.py` `_check_safety_block`, `handle_query` student-lookup branch
+- **Root cause:** Destructive verbs (`graduate`, `drop`, `remove`...) are matched anywhere in the message, and any message containing `history` goes to student lookup.
+- **Concrete failure:** "issue The Graduate to STU001" -> "Graduating classes is disabled"; "history books" -> "I couldn't find a student matching 'history books'".
+- **Fix:** Only block when the destructive verb is the first word (or follows "please/can you"), and route "history" to student lookup only when no book/category words are present.
+- **Verification:** New tests; existing safety tests must still pass.
+
+## R3-4. Typo corrector rewrites title words
+- **Location:** `services/assistant_service.py:166-225` (`normalize_query`)
+- **Root cause:** Fuzzy matching against command words is applied to every token.
+- **Concrete failure:** "The Novice" -> "the notice" (drafts an overdue notice); "White Fang" -> "write fang"; "Looking Glass" -> "looking class".
+- **Fix:** Fuzzy-correct only the first word (the command word). Other tokens are kept as typed.
+- **Verification:** New test; existing typo tests (`overdu boks`, `isue`, `retrn`) must still pass — they start with a command word or rely on exact vocab words like `boks`. Words in later positions that are in vocabulary are still lower-cased and kept.
+
+## R3-5. Division lost when extra words follow
+- **Location:** `services/assistant_service.py` `_extract_class_division` and the overdue/pending/notice call sites in `handle_query`
+- **Root cause:** Handlers re-parse the already lower-cased `norm` text, where "A" became "a" and is ignored when a word follows.
+- **Concrete failure:** "overdue class 10 A books" returns both 10 A and 10 B (reproduced: 2 rows, expected 1).
+- **Fix:** Pass the class/division parsed from the raw text into the three handlers.
+- **Verification:** New test.
+
+## R3-6. Pronoun expansion corrupts titles and crashes
+- **Location:** `services/assistant_service.py:1411-1424`
+- **Root cause:** `re.sub` with a raw replacement string (backslashes are escapes) and pronouns replaced anywhere.
+- **Concrete failure:** "issue Her Story to STU002" after viewing Rahul becomes "issue STU001 Story ..."; a last book titled `A\1B` raises `re.PatternError` (reproduced).
+- **Fix:** Use a function replacement, and only replace a pronoun when it is in a reference slot (`to him/her`, `his/her book`, `issue it`, `this/that book|student`).
+- **Verification:** New tests; the multi-turn memory test must still pass.
+
+## R3-7. Case-sensitive class filter
+- **Location:** `services/student_service.py:24-26`
+- **Fix:** Compare `LOWER(TRIM(class_name)) = LOWER(TRIM(?))`.
+- **Concrete failure:** "list class lkg students" with stored "LKG" returns nothing (reproduced).
+
+## R3-8. Assistant drawer and export handlers
+- **Location:** `ui/assistant_drawer.py` `submit_query`, `_export_response`; `ui/books_page.py`, `ui/students_page.py`, `ui/reports_page.py` export handlers
+- **Root cause:** `handle_query` can raise `ServiceError`/`DatabaseError` but the slot does not catch it. Exports run `get_books()`/`get_students()` on the UI thread before starting the worker and pass `self` (not the main window) so other pages stay clickable.
+- **Fix:** Catch errors in `submit_query` and show them in a chat bubble; pass `self.main_window` to `run_worker` for exports.
+- **Verification:** New offscreen UI test forcing an error in `handle_query`.
+- **Note:** Moving the row fetch fully into the worker is left as follow-up; the window-disable part is fixed.
+
+## R3-9. Unwired NLU model is required by the builds (open)
+- **Location:** `services/nlu_model.py`, `ml/`, `assets/assistant_model.json.gz` (all untracked), `school_library_management*.spec`
+- **Problem:** `assistant_service` never imports `nlu_model`; no tests. A clean checkout fails PyInstaller because the `.gz` is missing.
+- **Options:** (a) wire it in with tests and commit the asset; (b) drop it from the specs until ready. Not changed because it is unfinished user work.
+
+## R3-10. Assistant routing gaps and dead code
+- Delete dead `_handle_book_search`.
+- "books in Fiction category" should list Fiction books: when a category word is combined with a known category name, search books by that category.
+- "who returned books today" should match `returned today`: extend the date regex to allow `who returned ... today`.
+- Student code regex should accept one-letter prefixes (`S001`).
+- Splitting the 2,200-line file by job is recommended but not done (pure refactor, high churn).
+
+## R3-11 / R3-13 / R3-14 (open)
+- R3-11: use `students_fts` / `books_fts` for 3+ character searches in the two reports.
+- R3-13: in `_handle_return_intent`, pass the student query into `_query_issues_filtered` before fuzzy matching.
+- R3-14: extract `_issue_export_rows` / `_book_export_rows` helpers.
+
+## R3-12. Dead badge helpers
+- Delete `make_badge` and `badge_in_cell` from `ui/theme.py` (zero callers; `BadgeDelegate` is used instead). `_BADGE_STYLES` stays.

@@ -351,7 +351,7 @@ class ReportsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self, excel_service.export_rows, on_ok, on_err,
+        run_worker(self.main_window or self, excel_service.export_rows, on_ok, on_err,
                    cols, rows, filename,
                    sheet_title=report_type[:31],
                    report_title=f"{report_type} Report")

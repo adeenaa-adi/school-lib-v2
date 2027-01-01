@@ -246,29 +246,6 @@ class StatCard(QFrame):
         self.value_label.setText(str(value))
 
 
-def make_badge(text: str) -> QLabel:
-    """Return a colored status badge label for the given status text."""
-    label = QLabel(text)
-    label.setObjectName("statusBadge")
-    label.setAlignment(Qt.AlignCenter)
-    bg, fg = _BADGE_STYLES.get(text, ("#E5E7EB", "#374151"))
-    label.setStyleSheet(
-        f"background: {bg}; color: {fg}; border-radius: 12px; "
-        f"padding: 5px 10px; font-weight: 700; font-size: 12px;"
-    )
-    return label
-
-
-def badge_in_cell(text: str) -> QWidget:
-    """Wrap a badge in a centered container suitable for a table cell."""
-    container = QWidget()
-    layout = QHBoxLayout(container)
-    layout.setContentsMargins(8, 8, 8, 8)
-    layout.addWidget(make_badge(text))
-    layout.setAlignment(Qt.AlignCenter)
-    return container
-
-
 def make_button(text: str, kind: str = "primary") -> QPushButton:
     """Create a styled button. kind: primary|success|danger|secondary."""
     button = QPushButton(text)

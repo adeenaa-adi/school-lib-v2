@@ -608,4 +608,4 @@ class StudentsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self, excel_service.export_students, on_ok, on_err, students)
+        run_worker(self.main_window or self, excel_service.export_students, on_ok, on_err, students)
