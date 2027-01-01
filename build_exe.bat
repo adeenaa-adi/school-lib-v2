@@ -40,13 +40,17 @@ echo.
 REM ------------------------------------------------------------------
 REM  2. Install / verify PyInstaller
 REM ------------------------------------------------------------------
-echo Installing / upgrading PyInstaller...
-python -m pip install --upgrade pyinstaller
+echo Checking PyInstaller...
+python -m PyInstaller --version >nul 2>&1
 if errorlevel 1 (
-    echo.
-    echo [ERROR] Failed to install PyInstaller.
-    pause
-    exit /b 1
+    echo Installing PyInstaller...
+    python -m pip install pyinstaller
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] Failed to install PyInstaller.
+        pause
+        exit /b 1
+    )
 )
 echo.
 
@@ -67,17 +71,16 @@ REM ------------------------------------------------------------------
 REM  4. Verify required runtime files
 REM ------------------------------------------------------------------
 set "INTERNAL_DIR=dist\School Library Management System\_internal"
-set "PYTHON_DLL=!INTERNAL_DIR!\python314.dll"
-
-if not exist "!PYTHON_DLL!" (
+dir /b "!INTERNAL_DIR!\python3*.dll" >nul 2>&1
+if errorlevel 1 (
     echo.
-    echo [ERROR] Build incomplete — missing runtime DLL:
-    echo   !PYTHON_DLL!
+    echo [ERROR] Build incomplete — missing Python runtime DLL in:
+    echo   !INTERNAL_DIR!
     echo.
     pause
     exit /b 1
 )
-echo [OK] Runtime DLL found: python314.dll
+echo [OK] Python runtime DLL found in !INTERNAL_DIR!
 echo.
 
 REM ------------------------------------------------------------------

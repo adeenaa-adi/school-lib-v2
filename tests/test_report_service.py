@@ -106,3 +106,55 @@ class TestReportService:
             date_from="2026-07-01", date_to="2026-07-31"
         )
         assert len(rows) >= 1
+
+    def test_report_returned_books_filters_by_return_date(
+        self, fresh_db, sample_book, sample_student
+    ):
+        from services.book_service import add_book
+        from services.issue_service import issue_book, return_book
+
+        b2 = add_book({"title": "Second Book", "total_quantity": 2})
+        # Issued in June, returned in July -> must appear in July report.
+        i1 = issue_book(
+            sample_student["id"], sample_book["id"],
+            issue_date="2026-06-28", due_date="2026-07-05",
+        )
+        return_book(i1, return_date="2026-07-02")
+        # Issued in July, returned in August -> must NOT appear in July report.
+        i2 = issue_book(
+            sample_student["id"], b2,
+            issue_date="2026-07-01", due_date="2026-07-10",
+        )
+        return_book(i2, return_date="2026-08-05")
+
+        _, rows = report_service.report_returned_books(
+            date_from="2026-07-01", date_to="2026-07-31"
+        )
+        assert [r["issue_id"] for r in rows] == [i1]
+
+    def test_report_date_wise_return(self, fresh_db, sample_issue):
+        from services.issue_service import return_book
+
+        return_book(sample_issue["id"], return_date="2026-07-15")
+        _, rows = report_service.report_date_wise_return(
+            date_from="2026-07-10", date_to="2026-07-20"
+        )
+        assert [r["issue_id"] for r in rows] == [sample_issue["id"]]
+        _, empty = report_service.report_date_wise_return(
+            date_from="2026-07-01", date_to="2026-07-10"
+        )
+        assert empty == []
+
+    def test_report_most_issued_books(self, fresh_db, sample_book, sample_student):
+        from services.book_service import add_book
+        from services.issue_service import issue_book, return_book
+
+        b2 = add_book({"title": "Popular Book", "total_quantity": 2})
+        i1 = issue_book(sample_student["id"], b2, "2026-07-01", "2026-07-05")
+        return_book(i1, "2026-07-03")
+        issue_book(sample_student["id"], b2, "2026-07-04", "2026-07-09")
+
+        _, rows = report_service.report_most_issued_books()
+        assert rows[0]["id"] == b2
+        assert rows[0]["issue_count"] == 2
+        assert rows[1]["issue_count"] == 0

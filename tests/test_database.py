@@ -209,6 +209,17 @@ class TestTransaction:
         assert book is not None
         assert book["total_quantity"] >= 0
 
+    def test_transaction_wraps_sqlite_error_as_database_error(self, fresh_db, sample_book):
+        """sqlite3.Error inside transaction() is wrapped in DatabaseError."""
+        with pytest.raises(database.DatabaseError):
+            with database.transaction() as conn:
+                conn.execute(
+                    "UPDATE books SET total_quantity = -5 WHERE id = ?",
+                    (sample_book["id"],),
+                )
+        book = database.fetch_one("SELECT total_quantity FROM books WHERE id = ?", (sample_book["id"],))
+        assert book["total_quantity"] == sample_book["total_quantity"]
+
 
 # ---------------------------------------------------------------------------
 # Query helpers: error handling

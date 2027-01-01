@@ -77,6 +77,15 @@ class TestBackup:
             backup_service.set_backup_folder(None)
         assert path.startswith(os.path.join(config.DATA_DIR, "mybackups"))
 
+    def test_backup_uses_persisted_backup_path_setting(self, fresh_db):
+        from app import utils
+        backup_service.set_backup_folder(None)
+        custom_dir = tempfile.mkdtemp(prefix="backup_setting_")
+        utils.set_setting("backup_path", custom_dir)
+        path = backup_service.backup_database()
+        assert os.path.dirname(path) == custom_dir
+        assert os.path.isfile(path)
+
 
 # ---------------------------------------------------------------------------
 # Restore tests
@@ -103,6 +112,10 @@ class TestRestore:
         with pytest.raises(ServiceError, match="not be found"):
             backup_service.restore_database("/nonexistent/path.db")
 
+    def test_restore_same_file_raises(self, fresh_db):
+        with pytest.raises(ServiceError, match="currently active"):
+            backup_service.restore_database(config.DATABASE_PATH)
+
     def test_invalid_sqlite_file_raises(self, fresh_db):
         path = tempfile.mktemp(suffix=".db")
         _make_invalid_sqlite(path)
@@ -110,19 +123,71 @@ class TestRestore:
             backup_service.restore_database(path)
         os.unlink(path)
 
-    def test_integrity_check_failure_raises(self, fresh_db):
-        """A corrupted backup file should be rejected with an error."""
-        path = tempfile.mktemp(suffix=".db")
-        conn = sqlite3.connect(path)
-        conn.execute("CREATE TABLE books (id INTEGER)")
-        conn.execute("PRAGMA integrity_check")
+    def test_integrity_check_failure_raises(self, fresh_db, sample_book):
+        """A backup with a valid SQLite header but corrupted body fails integrity_check."""
+        backup_path = backup_service.backup_database()
+        with open(backup_path, "r+b") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            assert size > 4096
+            f.seek(4096)
+            f.write(b"\xFF" * min(4096, size - 4096))
+        with pytest.raises(ServiceError, match="corrupt|validate"):
+            backup_service.restore_database(backup_path)
+
+    def test_failed_replace_preserves_wal_sidecar(self, fresh_db, sample_book, monkeypatch):
+        """If os.replace fails during restore, live -wal sidecar must not be removed."""
+        backup_path = backup_service.backup_database()
+        removed = []
+        wal_path = config.DATABASE_PATH + "-wal"
+        orig_remove = backup_service.os.remove
+
+        def track_remove(path):
+            removed.append(path)
+            return orig_remove(path)
+
+        def fail_replace(src, dst):
+            # Create the WAL sentinel right before replace fails (after step 2's
+            # safety backup has opened and closed SQLite).
+            with open(wal_path, "wb") as f:
+                f.write(b"pending-wal-data")
+            raise OSError("locked by antivirus")
+
+        monkeypatch.setattr(backup_service.os, "remove", track_remove)
+        monkeypatch.setattr(backup_service.os, "replace", fail_replace)
+        with pytest.raises(ServiceError, match="replacing"):
+            backup_service.restore_database(backup_path)
+
+        assert os.path.exists(wal_path)
+        assert wal_path not in removed
+        orig_remove(wal_path)
+
+    def test_rollback_on_initialize_failure(self, fresh_db, sample_book, monkeypatch):
+        """If initialize_database fails after replace, safety backup is restored."""
+        from app import database
+        backup_path = backup_service.backup_database()
+        # Add a second book so live DB differs from backup.
+        from services.book_service import add_book
+        add_book({"title": "Second Live Book", "total_quantity": 2})
+
+        orig_init = database.initialize_database
+        calls = {"n": 0}
+
+        def fail_once():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise database.DatabaseError("schema check failed")
+            return orig_init()
+
+        monkeypatch.setattr(database, "initialize_database", fail_once)
+        with pytest.raises(ServiceError, match="schema could not be verified"):
+            backup_service.restore_database(backup_path)
+
+        assert calls["n"] == 2
+        conn = sqlite3.connect(config.DATABASE_PATH)
+        count = conn.execute("SELECT COUNT(*) FROM books").fetchone()[0]
         conn.close()
-        # Remove the SQLite header so it fails the integrity / header check.
-        with open(path, "wb") as f:
-            f.write(b"\x00" * 512)
-        with pytest.raises(ServiceError, match="valid|corrupt"):
-            backup_service.restore_database(path)
-        os.unlink(path)
+        assert count == 2
 
     def test_missing_required_tables_raises(self, fresh_db):
         path = tempfile.mktemp(suffix=".db")

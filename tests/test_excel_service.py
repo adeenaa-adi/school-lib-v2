@@ -52,6 +52,8 @@ class TestExport:
         wb = openpyxl.load_workbook(path)
         ws = wb.active
         assert ws.title == "Books"
+        headers = [ws.cell(5, col).value for col in range(1, ws.max_column + 1)]
+        assert "Status" in headers
 
     def test_export_students(self, fresh_db, sample_student, export_dir):
         path = excel_service.export_students()
@@ -79,6 +81,21 @@ class TestExport:
         assert "Students" in sheets
         assert "Book Issues" in sheets
         assert "Settings" in sheets
+        ws_books = wb["Books"]
+        headers = [ws_books.cell(1, col).value for col in range(1, ws_books.max_column + 1)]
+        assert "Status" in headers
+
+    def test_export_uses_persisted_settings(self, fresh_db, sample_book):
+        from app import utils
+        from services import backup_service
+        excel_service.set_export_folder(None)
+        backup_service.set_backup_folder(None)
+        exp_dir = tempfile.mkdtemp(prefix="exp_setting_")
+        bkp_dir = tempfile.mkdtemp(prefix="bkp_setting_")
+        utils.set_setting("export_path", exp_dir)
+        utils.set_setting("backup_path", bkp_dir)
+        assert os.path.dirname(excel_service.export_books()) == exp_dir
+        assert os.path.dirname(excel_service.export_full_backup()) == bkp_dir
 
     def test_export_folder_default(self, fresh_db):
         excel_service.set_export_folder(None)
@@ -224,6 +241,19 @@ class TestImportBookExtraFields:
         summary = excel_service.import_books(_save_temp(wb))
         assert summary.imported == 0
         assert summary.errors == 1
+
+    def test_non_finite_and_fractional_values_do_not_abort_import(self, fresh_db):
+        wb = _make_workbook([
+            ["Title", "Author", "Category", "Total Quantity", "Price"],
+            ["Good Book", "A", "C", "2", "15"],
+            ["NaN Price", "A", "C", "2", "nan"],
+            ["Inf Price", "A", "C", "2", "inf"],
+            ["Inf Qty", "A", "C", "inf", "10"],
+            ["Frac Qty", "A", "C", "3.7", "10"],
+        ])
+        summary = excel_service.import_books(_save_temp(wb))
+        assert summary.imported == 1
+        assert summary.errors == 4
 
     def test_blank_stock_no_clears_existing(self, fresh_db):
         first = _make_workbook([

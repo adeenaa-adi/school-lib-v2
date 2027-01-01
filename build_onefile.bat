@@ -55,13 +55,17 @@ echo.
 REM ------------------------------------------------------------------
 REM  3. Install / verify PyInstaller
 REM ------------------------------------------------------------------
-echo Installing / upgrading PyInstaller...
-python -m pip install --upgrade pyinstaller
+echo Checking PyInstaller...
+python -m PyInstaller --version >nul 2>&1
 if errorlevel 1 (
-    echo.
-    echo [ERROR] Failed to install PyInstaller.
-    pause
-    exit /b 1
+    echo Installing PyInstaller...
+    python -m pip install pyinstaller
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] Failed to install PyInstaller.
+        pause
+        exit /b 1
+    )
 )
 echo.
 

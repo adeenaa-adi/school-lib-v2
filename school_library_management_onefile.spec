@@ -8,11 +8,8 @@ data survives executable replacement.
 """
 
 import os
-import site
-import sys
-from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_submodules
 
 block_cipher = None
 
@@ -25,14 +22,10 @@ datas = [
     ("database/schema.sql", "database"),
 ]
 
-# Collect Qt data files (platform plugins, image formats, styles, etc.)
-datas += collect_data_files("PySide6", include_py_files=False)
-
 # ---------------------------------------------------------------------------
 # Hidden imports
 # ---------------------------------------------------------------------------
 hiddenimports = []
-hiddenimports += collect_submodules("PySide6")
 hiddenimports += collect_submodules("openpyxl")
 hiddenimports += [
     "et_xmlfile",

@@ -260,15 +260,24 @@ def import_students_batch(students: list[dict]) -> dict:
                         "updated_at=? WHERE id=?",
                         (name, class_name, division, now, ex["id"]),
                     )
+                    ex["name"] = name
+                    ex["class_name"] = class_name
+                    ex["division"] = division
                     updated += 1
                 else:
-                    conn.execute(
+                    cursor = conn.execute(
                         "INSERT INTO students (student_code, name, class_name, "
                         "division, status, created_at, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         (code, name, class_name, division,
                          config.STATUS_ACTIVE, now, now),
                     )
+                    existing[code] = {
+                        "id": cursor.lastrowid,
+                        "name": name,
+                        "class_name": class_name,
+                        "division": division,
+                    }
                     imported += 1
     except database.DatabaseError as exc:
         raise ServiceError("Error during batch import.") from exc

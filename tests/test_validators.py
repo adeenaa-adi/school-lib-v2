@@ -73,6 +73,11 @@ class TestValidateBookForm:
         result = validators.validate_book_form("Math", "5", price="25.50")
         assert result
 
+    def test_non_finite_price_fails(self):
+        assert not validators.validate_price("nan")
+        assert not validators.validate_price("inf")
+        assert not validators.validate_price("-inf")
+
 
 class TestValidateStudentForm:
     def test_empty_code_fails(self):

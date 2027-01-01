@@ -5,6 +5,8 @@ input before touching the database, and the UI shows ``result.message`` to the
 user. Messages are user-friendly (no technical/database terms).
 """
 
+import math
+
 from app import utils
 
 
@@ -60,6 +62,8 @@ def validate_price(value) -> ValidationResult:
     try:
         number = float(str(value).strip())
     except (ValueError, TypeError):
+        return fail("Price must be a valid number.")
+    if not math.isfinite(number):
         return fail("Price must be a valid number.")
     if number < 0:
         return fail("Price cannot be negative.")

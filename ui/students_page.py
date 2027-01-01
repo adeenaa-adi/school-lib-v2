@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
@@ -265,9 +264,13 @@ class StudentsPage(QWidget):
     def refresh(self):
         status_map = {"Active": "ACTIVE", "Inactive": "INACTIVE"}
         status = status_map.get(self.status_filter.currentText())
-        students = student_service.get_students(
-            search=self.search_input.text(), status=status
-        )
+        try:
+            students = student_service.get_students(
+                search=self.search_input.text(), status=status
+            )
+        except ServiceError as exc:
+            theme.show_error(self, str(exc))
+            return
         # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
         # with a model/view if browsing all rows at once is needed.
         shown = students[:config.MAX_TABLE_ROWS]
@@ -365,17 +368,13 @@ class StudentsPage(QWidget):
         StudentHistoryDialog(self, student).exec()
 
     def _delete_student(self, student):
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Question)
-        box.setWindowTitle("Delete Student")
-        box.setText("Are you sure you want to permanently delete this student?")
-        box.setInformativeText("This action cannot be undone.")
-        delete_btn = box.addButton("Delete", QMessageBox.AcceptRole)
-        cancel_btn = box.addButton("Cancel", QMessageBox.RejectRole)
-        box.setDefaultButton(cancel_btn)
-        theme._style_message_box(box)
-        box.exec()
-        if box.clickedButton() is not delete_btn:
+        if not theme.confirm(
+            self,
+            "Are you sure you want to permanently delete this student?\n\n"
+            "This action cannot be undone.",
+            title="Delete Student",
+            ok_text="Delete",
+        ):
             return
         try:
             student_service.delete_student(student["id"])
@@ -398,8 +397,12 @@ class StudentsPage(QWidget):
             theme.show_error(self, str(exc))
 
     def _export_excel(self):
+        status_map = {"Active": "ACTIVE", "Inactive": "INACTIVE"}
+        status = status_map.get(self.status_filter.currentText())
         try:
-            students = student_service.get_students(search=self.search_input.text())
+            students = student_service.get_students(
+                search=self.search_input.text(), status=status
+            )
         except ServiceError as exc:
             theme.show_error(self, str(exc))
             return

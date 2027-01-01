@@ -3,7 +3,7 @@
 import logging
 from datetime import datetime
 
-from PySide6.QtCore import QDate
+from PySide6.QtCore import QDate, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
@@ -72,6 +72,12 @@ class ReportsPage(QWidget):
         self.main_window = main_window
         self._columns = []
         self._rows = []
+        self._student_rows = []
+        self._last_date = QDate.currentDate()
+        self._student_search_timer = QTimer(self)
+        self._student_search_timer.setSingleShot(True)
+        self._student_search_timer.setInterval(250)
+        self._student_search_timer.timeout.connect(self._search_students)
         self._build_ui()
 
     def _build_ui(self):
@@ -141,7 +147,9 @@ class ReportsPage(QWidget):
         sel_layout.addWidget(sel_header)
         self.student_search_input = QLineEdit()
         self.student_search_input.setPlaceholderText("Search by student ID, name, or class")
-        self.student_search_input.textChanged.connect(self._search_students)
+        self.student_search_input.textChanged.connect(
+            lambda _: self._student_search_timer.start()
+        )
         sel_layout.addWidget(self.student_search_input)
         self.student_table = QTableWidget(0, 3)
         self.student_table.setHorizontalHeaderLabels(["Student ID", "Name", "Class"])
@@ -165,7 +173,19 @@ class ReportsPage(QWidget):
     def _current_type(self):
         return REPORT_TYPES[self.type_combo.currentIndex()]
 
+    def _sync_today(self):
+        today = QDate.currentDate()
+        if today != self._last_date:
+            if self.date_to.date() == self._last_date:
+                self.date_to.setDate(today)
+            self._last_date = today
+
     def _on_type_changed(self):
+        self._sync_today()
+        self._clear_main_table()
+        self.export_btn.setEnabled(False)
+        self.status_label.setText("")
+
         report_type = self._current_type()
         is_student_history = report_type == STUDENT_HISTORY_TYPE
         needs_date = report_type in NEEDS_DATE_FILTER
@@ -180,11 +200,11 @@ class ReportsPage(QWidget):
 
         if is_student_history:
             self._clear_student_table()
-            self._clear_main_table()
             self._search_students()
 
     def refresh(self):
         """Keep a visible report in sync after data changes."""
+        self._sync_today()
         if self._current_type() == STUDENT_HISTORY_TYPE:
             self._search_students()
         elif self._columns:
@@ -237,17 +257,19 @@ class ReportsPage(QWidget):
         except ServiceError as exc:
             theme.show_error(self, str(exc))
             return
-        self._student_rows = students
-        self.student_table.setRowCount(0)
-        for st in students:
-            r = self.student_table.rowCount()
-            self.student_table.insertRow(r)
+        # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
+        # with a model/view if browsing all rows at once is needed.
+        self._student_rows = students[:config.MAX_TABLE_ROWS]
+        self.student_table.setUpdatesEnabled(False)
+        self.student_table.setRowCount(len(self._student_rows))
+        for r, st in enumerate(self._student_rows):
             self.student_table.setItem(r, 0, QTableWidgetItem(st.get("student_code") or ""))
             self.student_table.setItem(r, 1, QTableWidgetItem(st.get("name") or ""))
             cls = st.get("class_name") or ""
             div = st.get("division") or ""
             cls_display = f"{cls} {div}".strip()
             self.student_table.setItem(r, 2, QTableWidgetItem(cls_display))
+        self.student_table.setUpdatesEnabled(True)
         self.student_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
 
     def _on_student_selected(self):

@@ -36,6 +36,7 @@ class ReturnBookPage(QWidget):
         super().__init__()
         self.main_window = main_window
         self.selected_issue = None
+        self._last_date = QDate.currentDate()
         self._build_ui()
         self.refresh()
 
@@ -166,6 +167,10 @@ class ReturnBookPage(QWidget):
         return label
 
     def refresh(self):
+        today = QDate.currentDate()
+        if today != self._last_date:
+            self._last_date = today
+            self.return_date.setDate(today)
         self.selected_issue = None
         self.return_button.setEnabled(False)
         self._clear_detail()
@@ -283,11 +288,10 @@ class ReturnBookPage(QWidget):
             )
             theme.show_success(self, "Book returned successfully.")
             self.remarks_input.clear()
-            self.main_window.refresh_all()
-            self.selected_issue = None
-            self.return_button.setEnabled(False)
-            self._clear_detail()
+            today = QDate.currentDate()
+            self._last_date = today
+            self.return_date.setDate(today)
             self.table.clearSelection()
-            self.refresh()
+            self.main_window.refresh_all()
         except ServiceError as exc:
             theme.show_error(self, str(exc))

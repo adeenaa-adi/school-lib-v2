@@ -1,6 +1,7 @@
 """Shared utility helpers: date/time, settings access, activity logging, data helpers."""
 
 import logging
+import os
 from datetime import datetime
 
 from app import config, database
@@ -109,6 +110,25 @@ def normalize_key(text: str) -> str:
     if not text:
         return ""
     return " ".join(str(text).strip().lower().split())
+
+
+def compute_book_key(title: str, author: str = None,
+                     category: str = None) -> str:
+    """Build the normalized unique key for a book."""
+    parts = [
+        normalize_key(title or ""),
+        normalize_key(author or ""),
+        normalize_key(category or ""),
+    ]
+    return "|".join(parts)
+
+
+def resolve_dir(path, default: str) -> str:
+    """Resolve a folder setting; relative paths live under the app data dir."""
+    target = path or default
+    if not os.path.isabs(target):
+        target = os.path.join(config.DATA_DIR, target)
+    return target
 
 
 def like_pattern(text: str) -> str:

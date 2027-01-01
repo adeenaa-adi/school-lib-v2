@@ -62,7 +62,7 @@ Or compile from the command line:
 
 The installer:
 
-- Installs to `%LOCALAPPDATA%\Programs\School Library Management System\`
+- Installs to `C:\Program Files\School Library Management System\`
 - Creates a Desktop shortcut
 - Adds Start Menu entries
 - Preserves existing data on reinstall (database, backups, exports, logs)

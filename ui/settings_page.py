@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import utils
+from app import database, utils
 from services import ServiceError, backup_service, excel_service
 from ui import theme
 from ui.workers import run_worker
@@ -155,11 +155,15 @@ class SettingsPage(QWidget):
         self.backup_info.setText(backup_service.last_backup_display())
 
     def _save_settings(self):
-        utils.set_setting("school_name", self.school_input.text().strip())
-        utils.set_setting("library_name", self.library_input.text().strip())
-        utils.set_setting("default_due_days", self.due_input.value())
-        utils.set_setting("backup_path", self.backup_path_input.text().strip())
-        utils.set_setting("export_path", self.export_path_input.text().strip())
+        try:
+            utils.set_setting("school_name", self.school_input.text().strip())
+            utils.set_setting("library_name", self.library_input.text().strip())
+            utils.set_setting("default_due_days", self.due_input.value())
+            utils.set_setting("backup_path", self.backup_path_input.text().strip())
+            utils.set_setting("export_path", self.export_path_input.text().strip())
+        except database.DatabaseError as exc:
+            theme.show_error(self, f"Unable to save settings: {exc}")
+            return
         updated = {
             "school_name": self.school_input.text().strip(),
             "library_name": self.library_input.text().strip(),
@@ -225,4 +229,10 @@ class SettingsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self, backup_service.restore_database, on_ok, on_err, backup_path)
+        run_worker(
+            self.main_window,
+            backup_service.restore_database,
+            on_ok,
+            on_err,
+            backup_path,
+        )

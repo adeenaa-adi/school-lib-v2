@@ -15,48 +15,17 @@ from PySide6.QtWidgets import (
 
 from app import config, utils
 from services import backup_service, excel_service
+from ui.books_page import BooksPage
+from ui.dashboard import DashboardPage
+from ui.issue_book_page import IssueBookPage
+from ui.reports_page import ReportsPage
+from ui.return_book_page import ReturnBookPage
+from ui.settings_page import SettingsPage
+from ui.students_page import StudentsPage
 from ui.theme import LogoLabel
 
 SIDEBAR_BG = "#071C43"
 NAV_ACTIVE_BG = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #246BFD, stop:1 #1556D8)"
-
-# ---------------------------------------------------------------------------
-# Page imports — gracefully degrade to placeholder for any that don't exist
-# ---------------------------------------------------------------------------
-try:
-    from ui.dashboard import DashboardPage
-except ImportError:
-    DashboardPage = None
-
-try:
-    from ui.books_page import BooksPage
-except ImportError:
-    BooksPage = None
-
-try:
-    from ui.students_page import StudentsPage
-except ImportError:
-    StudentsPage = None
-
-try:
-    from ui.issue_book_page import IssueBookPage
-except ImportError:
-    IssueBookPage = None
-
-try:
-    from ui.return_book_page import ReturnBookPage
-except ImportError:
-    ReturnBookPage = None
-
-try:
-    from ui.reports_page import ReportsPage
-except ImportError:
-    ReportsPage = None
-
-try:
-    from ui.settings_page import SettingsPage
-except ImportError:
-    SettingsPage = None
 
 # ---------------------------------------------------------------------------
 # Sidebar entries
@@ -70,17 +39,6 @@ NAV_ITEMS = [
     ("Reports", "reports"),
     ("Settings", "settings"),
 ]
-
-class PlaceholderPage(QWidget):
-    """Fallback shown when a page module is not yet created."""
-
-    def __init__(self, title: str):
-        super().__init__()
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 24, 28, 24)
-        label = QLabel(f"{title} — Coming Soon")
-        label.setObjectName("pageTitle")
-        layout.addWidget(label)
 
 
 class MainWindow(QMainWindow):
@@ -153,7 +111,8 @@ class MainWindow(QMainWindow):
         logo = LogoLabel(56)
         layout.addWidget(logo, alignment=Qt.AlignCenter)
 
-        self.brand = QLabel("School Library")
+        library_name = utils.get_setting("library_name", "School Library").strip()
+        self.brand = QLabel(library_name or "School Library")
         self.brand.setStyleSheet("color: #FFFFFF; font-size: 18px; font-weight: 700; padding: 8px 18px 0;")
         self.brand.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.brand)
@@ -213,20 +172,17 @@ class MainWindow(QMainWindow):
         self.pages = []
 
         page_specs = [
-            ("dashboard", DashboardPage, "Dashboard"),
-            ("books", BooksPage, "Books Management"),
-            ("students", StudentsPage, "Student Management"),
-            ("issue", IssueBookPage, "Issue Book"),
-            ("return", ReturnBookPage, "Return Book"),
-            ("reports", ReportsPage, "Reports"),
-            ("settings", SettingsPage, "Settings"),
+            ("dashboard", DashboardPage),
+            ("books", BooksPage),
+            ("students", StudentsPage),
+            ("issue", IssueBookPage),
+            ("return", ReturnBookPage),
+            ("reports", ReportsPage),
+            ("settings", SettingsPage),
         ]
 
-        for attr, page_cls, title in page_specs:
-            if page_cls is not None:
-                page = page_cls(self)
-            else:
-                page = PlaceholderPage(title)
+        for attr, page_cls in page_specs:
+            page = page_cls(self)
             setattr(self, attr, page)
             self.pages.append(page)
 
@@ -245,19 +201,21 @@ class MainWindow(QMainWindow):
             page.refresh()
 
     # -- Public refresh hooks -----------------------------------------------
-    def navigate(self, index: int):
-        self._select_page(index)
-
     def refresh_all(self):
-        for page in self.pages:
-            if hasattr(page, "refresh"):
-                page.refresh()
+        current = self.stack.currentWidget()
+        if current is not None and hasattr(current, "refresh"):
+            current.refresh()
         self._refresh_top_bar()
 
     def reload_after_restore(self):
-        if hasattr(self.reports, "_search_students"):
-            self.reports._search_students()
-        self.refresh_all()
+        backup_service.set_backup_folder(None)
+        excel_service.set_export_folder(None)
+        library_name = utils.get_setting("library_name", "School Library").strip()
+        self.brand.setText(library_name or "School Library")
+        due_days = int(utils.get_setting("default_due_days", 7))
+        if hasattr(self, "issue") and hasattr(self.issue, "set_default_due_days"):
+            self.issue.set_default_due_days(due_days)
+        self._refresh_top_bar()
         self._select_page(0)
 
     def _refresh_top_bar(self):
@@ -269,30 +227,15 @@ class MainWindow(QMainWindow):
         )
 
     def apply_updated_settings(self, settings: dict):
-        school_name = settings.get("school_name", "").strip()
         library_name = settings.get("library_name", "").strip()
         due_days = int(settings.get("default_due_days", 7))
-
-        if school_name or library_name:
-            self._refresh_top_bar()
 
         if library_name:
             self.brand.setText(library_name)
 
-        if hasattr(self, "dashboard"):
-            self.dashboard.refresh()
-
-        if hasattr(self, "books"):
-            self.books.refresh()
-
         if hasattr(self, "issue") and hasattr(self.issue, "set_default_due_days"):
             self.issue.set_default_due_days(due_days)
 
-        if hasattr(self, "reports") and hasattr(self.reports, "refresh"):
-            self.reports.refresh()
-
-        if hasattr(self, "settings"):
-            self.settings.refresh()
-
         backup_service.set_backup_folder(settings.get("backup_path", ""))
         excel_service.set_export_folder(settings.get("export_path", ""))
+        self.refresh_all()

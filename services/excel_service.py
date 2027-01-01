@@ -5,6 +5,7 @@ and full backups. It is never the main data store.
 """
 
 import logging
+import math
 import os
 import zipfile
 from datetime import datetime
@@ -15,7 +16,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from app import config, database, utils
-from services import ServiceError, book_service, student_service
+from services import ServiceError, backup_service, book_service, student_service
 
 logger = logging.getLogger(__name__)
 _export_folder = None
@@ -153,7 +154,16 @@ def import_books(file_path: str) -> ImportSummary:
                 summary.add_skip(row_number, "Missing book title.")
                 continue
             try:
-                total = int(float(total_qty)) if total_qty else 0
+                if total_qty:
+                    raw_num = float(total_qty)
+                    if not math.isfinite(raw_num) or not raw_num.is_integer():
+                        summary.add_error(
+                            row_number, "Total quantity must be a whole number."
+                        )
+                        continue
+                    total = int(raw_num)
+                else:
+                    total = 0
             except (ValueError, TypeError):
                 summary.add_error(row_number, "Total quantity is not a number.")
                 continue
@@ -164,11 +174,7 @@ def import_books(file_path: str) -> ImportSummary:
             author = _cell(row, headers, "Author")
             category = _cell(row, headers, "Category")
 
-            book_key = (
-                utils.normalize_key(title) + "|"
-                + utils.normalize_key(author) + "|"
-                + utils.normalize_key(category)
-            )
+            book_key = utils.compute_book_key(title, author, category)
             if book_key in seen_in_file:
                 summary.add_duplicate_in_file(row_number, seen_in_file[book_key])
                 continue
@@ -338,7 +344,7 @@ def export_books(rows=None) -> str:
         rows = book_service.get_books()
     columns = ["Book ID", "Title", "Author", "Category",
                "Total Quantity", "Available Quantity", "Stock no", "Price",
-               "Created At", "Updated At"]
+               "Status", "Created At", "Updated At"]
     table = [
         {
             "id": b["id"], "title": b["title"], "author": b.get("author"),
@@ -347,6 +353,7 @@ def export_books(rows=None) -> str:
             "available_quantity": b["available_quantity"],
             "stock_no": b.get("stock_no") or "",
             "price": b.get("price", 0.0),
+            "status": b.get("status", config.STATUS_ACTIVE),
             "created_at": b.get("created_at"),
             "updated_at": b.get("updated_at"),
         }
@@ -386,7 +393,7 @@ def export_full_backup(directory: str = None) -> str:
     ws_books.title = "Books"
     book_cols = ["Book ID", "Title", "Author", "Category",
                  "Total Quantity", "Available Quantity", "Stock no", "Price",
-                 "Created At", "Updated At"]
+                 "Status", "Created At", "Updated At"]
     _write_table(ws_books, book_cols,
                  [{
                      "id": r["id"], "title": r["title"],
@@ -395,6 +402,7 @@ def export_full_backup(directory: str = None) -> str:
                      "available_quantity": r["available_quantity"],
                      "stock_no": r["stock_no"] or "",
                      "price": r["price"],
+                     "status": r["status"],
                      "created_at": r["created_at"],
                      "updated_at": r["updated_at"],
                  } for r in database.fetch_all("SELECT * FROM books ORDER BY id")],
@@ -425,7 +433,12 @@ def export_full_backup(directory: str = None) -> str:
         1,
     )
 
-    target_dir = _resolve_dir(directory, config.BACKUPS_DIR)
+    target_dir = utils.resolve_dir(
+        directory
+        or backup_service._backup_folder
+        or utils.get_setting("backup_path", ""),
+        config.BACKUPS_DIR,
+    )
     os.makedirs(target_dir, exist_ok=True)
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     path = os.path.join(target_dir, f"library_full_backup_{stamp}.xlsx")
@@ -465,32 +478,29 @@ def _issue_backup_rows():
 
 
 def _write_table(worksheet, columns, rows, start_row):
-    """Write a header row + data rows and auto-size columns."""
+    """Write a header row + data rows and auto-size columns in one pass."""
+    max_widths = [len(str(h)) for h in columns]
     for col_idx, header in enumerate(columns, start=1):
         cell = worksheet.cell(row=start_row, column=col_idx, value=header)
         cell.fill = _HEADER_FILL
         cell.font = _HEADER_FONT
         cell.alignment = Alignment(horizontal="center")
 
+    col_count = len(columns)
     for r_offset, row in enumerate(rows, start=1):
-        values = list(row.values())
-        for col_idx in range(len(columns)):
-            value = values[col_idx] if col_idx < len(values) else ""
+        for col_idx, value in enumerate(row.values()):
+            if col_idx >= col_count:
+                break
             worksheet.cell(row=start_row + r_offset, column=col_idx + 1,
                            value=value)
+            if value is not None:
+                length = len(str(value))
+                if length > max_widths[col_idx]:
+                    max_widths[col_idx] = length
 
-    _autosize(worksheet, columns, rows, start_row)
-
-
-def _autosize(worksheet, columns, rows, start_row):
-    for col_idx in range(len(columns)):
-        max_len = len(str(columns[col_idx]))
-        for row in rows:
-            values = list(row.values())
-            if col_idx < len(values) and values[col_idx] is not None:
-                max_len = max(max_len, len(str(values[col_idx])))
+    for col_idx, width in enumerate(max_widths):
         letter = get_column_letter(col_idx + 1)
-        worksheet.column_dimensions[letter].width = min(max_len + 4, 45)
+        worksheet.column_dimensions[letter].width = min(width + 4, 45)
 
 
 def _open_workbook(file_path: str):
@@ -522,15 +532,10 @@ def _timestamped_filename(base: str, ext: str = ".xlsx") -> str:
     return f"{base}_{ts}{ext}"
 
 
-def _resolve_dir(path, default) -> str:
-    """Resolve a folder setting; relative paths live under the app data dir."""
-    target = path or default
-    if not os.path.isabs(target):
-        target = os.path.join(config.DATA_DIR, target)
-    return target
-
-
 def _export_path(filename: str) -> str:
-    folder = _resolve_dir(_export_folder, config.EXPORTS_DIR)
+    folder = utils.resolve_dir(
+        _export_folder or utils.get_setting("export_path", ""),
+        config.EXPORTS_DIR,
+    )
     os.makedirs(folder, exist_ok=True)
     return os.path.join(folder, filename)

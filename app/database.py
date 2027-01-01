@@ -102,15 +102,6 @@ def initialize_database() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _compute_book_key(title, author, category):
-    parts = [
-        utils.normalize_key(title or ""),
-        utils.normalize_key(author or ""),
-        utils.normalize_key(category or ""),
-    ]
-    return "|".join(parts)
-
-
 def _ensure_migration_audit(conn):
     """Create migration_audit if missing, adding status column for existing."""
     conn.execute("""
@@ -157,7 +148,7 @@ def _migrate_v1_to_v2(conn):
     ).fetchall()
     groups = {}
     for row in rows:
-        key = _compute_book_key(row["title"], row["author"], row["category"])
+        key = utils.compute_book_key(row["title"], row["author"], row["category"])
         groups.setdefault(key, []).append(dict(row))
 
     merged_ok = 0
@@ -403,15 +394,11 @@ def _run_migrations(conn):
 
 
 def _load_schema_sql() -> str:
-    """Load schema.sql from disk, falling back to an embedded copy.
-
-    The embedded fallback means a packaged .exe still works even if the
-    external schema file is missing.
-    """
-    if os.path.exists(config.SCHEMA_PATH):
-        with open(config.SCHEMA_PATH, "r", encoding="utf-8") as handle:
-            return handle.read()
-    return _EMBEDDED_SCHEMA
+    """Load schema.sql from disk. Raises DatabaseError if missing."""
+    if not os.path.exists(config.SCHEMA_PATH):
+        raise DatabaseError(f"Schema file not found: {config.SCHEMA_PATH}")
+    with open(config.SCHEMA_PATH, "r", encoding="utf-8") as handle:
+        return handle.read()
 
 
 # ---------------------------------------------------------------------------
@@ -475,103 +462,11 @@ def transaction():
     try:
         yield conn
         conn.commit()
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise DatabaseError(str(exc)) from exc
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
-
-
-# Minimal embedded schema fallback (kept in sync with database/schema.sql).
-_EMBEDDED_SCHEMA = """
-PRAGMA foreign_keys = ON;
-CREATE TABLE IF NOT EXISTS books (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL,
-    author TEXT,
-    category TEXT,
-    book_key TEXT,
-    total_quantity INTEGER NOT NULL CHECK (total_quantity >= 0),
-    available_quantity INTEGER NOT NULL CHECK (available_quantity >= 0),
-    price REAL NOT NULL DEFAULT 0.0,
-    stock_no TEXT,
-    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'INACTIVE')),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    CHECK (available_quantity <= total_quantity)
-);
-CREATE TABLE IF NOT EXISTS students (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    student_code TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL,
-    class_name TEXT,
-    division TEXT,
-    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'INACTIVE')),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS book_issues (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    book_id INTEGER NOT NULL,
-    student_id INTEGER NOT NULL,
-    issue_date TEXT NOT NULL,
-    due_date TEXT,
-    return_date TEXT,
-    status TEXT NOT NULL DEFAULT 'ISSUED'
-        CHECK (status IN ('ISSUED', 'RETURNED', 'LOST', 'DAMAGED')),
-    remarks TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    FOREIGN KEY (book_id) REFERENCES books(id),
-    FOREIGN KEY (student_id) REFERENCES students(id),
-    CHECK (return_date IS NULL OR return_date >= issue_date)
-);
-CREATE TABLE IF NOT EXISTS settings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    setting_key TEXT NOT NULL UNIQUE,
-    setting_value TEXT
-);
-CREATE TABLE IF NOT EXISTS activity_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    action_type TEXT NOT NULL,
-    description TEXT,
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS migration_audit (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    migration_from INTEGER NOT NULL,
-    migration_to INTEGER NOT NULL,
-    table_name TEXT NOT NULL,
-    row_id INTEGER,
-    column_name TEXT NOT NULL DEFAULT '',
-    old_value TEXT,
-    new_value TEXT,
-    status TEXT NOT NULL DEFAULT 'corrected'
-        CHECK (status IN ('corrected', 'manual_review_required')),
-    reason TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_issue
-ON book_issues(student_id, book_id) WHERE status = 'ISSUED';
-CREATE INDEX IF NOT EXISTS idx_books_title ON books(title);
-CREATE INDEX IF NOT EXISTS idx_books_author ON books(author);
-CREATE INDEX IF NOT EXISTS idx_books_category ON books(category);
-
-CREATE INDEX IF NOT EXISTS idx_books_status ON books(status);
-CREATE INDEX IF NOT EXISTS idx_students_code ON students(student_code);
-CREATE INDEX IF NOT EXISTS idx_students_name ON students(name);
-CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_name);
-CREATE INDEX IF NOT EXISTS idx_students_status ON students(status);
-CREATE INDEX IF NOT EXISTS idx_issues_book_id ON book_issues(book_id);
-CREATE INDEX IF NOT EXISTS idx_issues_student_id ON book_issues(student_id);
-CREATE INDEX IF NOT EXISTS idx_issues_status ON book_issues(status);
-CREATE INDEX IF NOT EXISTS idx_issues_issue_date ON book_issues(issue_date);
-CREATE INDEX IF NOT EXISTS idx_issues_due_date ON book_issues(due_date);
-CREATE INDEX IF NOT EXISTS idx_issues_return_date ON book_issues(return_date);
-INSERT OR IGNORE INTO settings (setting_key, setting_value) VALUES
-('school_name', 'ABC Public School'),
-('library_name', 'School Library'),
-('default_due_days', '7'),
-('backup_path', 'backups'),
-('export_path', 'exports');
-"""

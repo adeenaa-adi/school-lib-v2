@@ -26,14 +26,6 @@ def _timestamp_for_filename() -> str:
     return datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
 
-def _resolve_dir(path, default) -> str:
-    """Resolve a folder setting; relative paths live under the app data dir."""
-    target = path or default
-    if not os.path.isabs(target):
-        target = os.path.join(config.DATA_DIR, target)
-    return target
-
-
 def backup_database(directory: str = None) -> str:
     """Copy the live database to a timestamped file in the backups folder.
 
@@ -43,7 +35,10 @@ def backup_database(directory: str = None) -> str:
     if not os.path.exists(config.DATABASE_PATH):
         raise ServiceError("No database file found to back up.")
 
-    target_dir = _resolve_dir(directory or _backup_folder, config.BACKUPS_DIR)
+    target_dir = utils.resolve_dir(
+        directory or _backup_folder or utils.get_setting("backup_path", ""),
+        config.BACKUPS_DIR,
+    )
     os.makedirs(target_dir, exist_ok=True)
     filename = f"library_backup_{_timestamp_for_filename()}.db"
     dest = os.path.join(target_dir, filename)
@@ -81,22 +76,26 @@ def restore_database(backup_path: str) -> str:
     if not backup_path or not os.path.exists(backup_path):
         raise ServiceError("Selected backup file could not be found.")
 
+    if os.path.exists(config.DATABASE_PATH) and os.path.samefile(
+        backup_path, config.DATABASE_PATH
+    ):
+        raise ServiceError("Cannot restore from the currently active database file.")
+
     if not _looks_like_sqlite(backup_path):
         raise ServiceError("The selected file is not a valid database backup.")
 
     # 1) Validate backup integrity before touching the live file.
+    check = None
     try:
         check = sqlite3.connect(backup_path)
         integrity = check.execute("PRAGMA integrity_check").fetchone()
         if not integrity or integrity[0] != "ok":
-            check.close()
             raise ServiceError("The backup file is corrupted and cannot be restored.")
         tables = {
             r[0] for r in check.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        check.close()
         missing = _REQUIRED_TABLES - tables
         if missing:
             raise ServiceError(
@@ -104,6 +103,9 @@ def restore_database(backup_path: str) -> str:
             )
     except sqlite3.Error as exc:
         raise ServiceError("Could not validate the backup file.") from exc
+    finally:
+        if check is not None:
+            check.close()
 
     # 2) Auto-backup current database before overwriting.
     safety_path = None
@@ -119,15 +121,11 @@ def restore_database(backup_path: str) -> str:
             )
             shutil.copy2(config.DATABASE_PATH, safety_path)
 
-    # 3) Replace the live database file only after a complete copy, and drop
-    #    stale WAL sidecars so they are not replayed onto the restored file.
+    # 3) Replace the live database file atomically, then drop stale WAL
+    #    sidecars so they are not replayed onto the restored file.
     temp_path = config.DATABASE_PATH + ".restore-tmp"
     try:
         shutil.copy2(backup_path, temp_path)
-        for suffix in ("-wal", "-shm"):
-            sidecar = config.DATABASE_PATH + suffix
-            if os.path.exists(sidecar):
-                os.remove(sidecar)
         os.replace(temp_path, config.DATABASE_PATH)
     except OSError as exc:
         if os.path.exists(temp_path):
@@ -139,17 +137,26 @@ def restore_database(backup_path: str) -> str:
             "Restore failed while replacing the database file."
         ) from exc
 
+    _remove_wal_sidecars()
+
     # 4) Make sure the restored database has the required schema/objects.
     try:
         database.initialize_database()
     except database.DatabaseError as exc:
         # Try to roll back from the safety backup.
         if safety_path and os.path.exists(safety_path):
+            rollback_tmp = config.DATABASE_PATH + ".rollback-tmp"
             try:
-                shutil.copy2(safety_path, config.DATABASE_PATH)
+                shutil.copy2(safety_path, rollback_tmp)
+                os.replace(rollback_tmp, config.DATABASE_PATH)
+                _remove_wal_sidecars()
                 database.initialize_database()
             except (OSError, database.DatabaseError):
-                pass
+                if os.path.exists(rollback_tmp):
+                    try:
+                        os.remove(rollback_tmp)
+                    except OSError:
+                        pass
         raise ServiceError(
             "The backup was restored but the schema could not be verified. "
             "Try restoring again or contact support."
@@ -173,6 +180,17 @@ def last_backup_display() -> str:
         return dt.strftime("%d %B %Y, %I:%M %p")
     except ValueError:
         return value
+
+
+def _remove_wal_sidecars() -> None:
+    """Remove stale SQLite WAL/SHM sidecar files after replacing the DB."""
+    for suffix in ("-wal", "-shm"):
+        sidecar = config.DATABASE_PATH + suffix
+        if os.path.exists(sidecar):
+            try:
+                os.remove(sidecar)
+            except OSError:
+                pass
 
 
 def _looks_like_sqlite(path: str) -> bool:

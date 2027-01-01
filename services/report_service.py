@@ -6,6 +6,7 @@ generically and the Excel service exports them the same way.
 """
 
 import logging
+import sqlite3
 
 from app import database, utils
 from services import ServiceError, issue_service, student_service
@@ -18,28 +19,39 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 def dashboard_summary() -> dict:
     """Return all headline numbers for the dashboard cards."""
+    conn = None
     try:
+        conn = database.get_connection()
+        book_row = conn.execute(
+            "SELECT COALESCE(SUM(total_quantity), 0), "
+            "COALESCE(SUM(available_quantity), 0) "
+            "FROM books WHERE status = 'ACTIVE'"
+        ).fetchone()
+        student_count = conn.execute(
+            "SELECT COUNT(*) FROM students WHERE status = 'ACTIVE'"
+        ).fetchone()[0]
+        issue_row = conn.execute(
+            "SELECT COUNT(*), "
+            "COALESCE(SUM(CASE WHEN due_date IS NOT NULL "
+            "AND date(due_date) < date(?) THEN 1 ELSE 0 END), 0) "
+            "FROM book_issues WHERE status = 'ISSUED'",
+            (utils.today_str(),),
+        ).fetchone()
+        issued_books = int(issue_row[0])
         return {
-            "total_books": int(database.fetch_value(
-                "SELECT COALESCE(SUM(total_quantity), 0) FROM books WHERE status = 'ACTIVE'",
-                default=0)),
-            "available_books": int(database.fetch_value(
-                "SELECT COALESCE(SUM(available_quantity), 0) FROM books WHERE status = 'ACTIVE'",
-                default=0)),
-            "issued_books": int(database.fetch_value(
-                "SELECT COUNT(*) FROM book_issues WHERE status = 'ISSUED'", default=0)),
-            "total_students": int(database.fetch_value(
-                "SELECT COUNT(*) FROM students WHERE status = 'ACTIVE'", default=0)),
-            "pending_returns": int(database.fetch_value(
-                "SELECT COUNT(*) FROM book_issues WHERE status = 'ISSUED'", default=0)),
-            "overdue_books": int(database.fetch_value(
-                "SELECT COUNT(*) FROM book_issues WHERE status = 'ISSUED' "
-                "AND due_date IS NOT NULL AND date(due_date) < date(?)",
-                (utils.today_str(),), default=0)),
+            "total_books": int(book_row[0]),
+            "available_books": int(book_row[1]),
+            "issued_books": issued_books,
+            "total_students": int(student_count),
+            "pending_returns": issued_books,
+            "overdue_books": int(issue_row[1]),
         }
-    except database.DatabaseError:
+    except (sqlite3.Error, database.DatabaseError):
         logger.exception("dashboard_summary failed")
         raise ServiceError("Unable to load dashboard summary.")
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def recent_issues(limit: int = 8):
@@ -218,6 +230,7 @@ def report_date_wise_return(date_from: str = None, date_to: str = None):
 def _issue_report(status, search="", date_from=None, date_to=None):
     try:
         like = utils.like_pattern(search) if search else "%"
+        date_col = "return_date" if status == "RETURNED" else "issue_date"
         clauses = [
             "bi.status = ?",
             "(s.student_code LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\' "
@@ -225,10 +238,10 @@ def _issue_report(status, search="", date_from=None, date_to=None):
         ]
         params = [status, like, like, like]
         if date_from:
-            clauses.append("date(bi.issue_date) >= date(?)")
+            clauses.append(f"date(bi.{date_col}) >= date(?)")
             params.append(date_from)
         if date_to:
-            clauses.append("date(bi.issue_date) <= date(?)")
+            clauses.append(f"date(bi.{date_col}) <= date(?)")
             params.append(date_to)
         where = " AND ".join(clauses)
         rows = database.fetch_all(
@@ -236,7 +249,7 @@ def _issue_report(status, search="", date_from=None, date_to=None):
             f"b.title AS book_title, bi.issue_date, bi.due_date, bi.return_date, "
             f"bi.status FROM book_issues bi JOIN books b ON bi.book_id = b.id "
             f"JOIN students s ON bi.student_id = s.id WHERE {where} "
-            f"ORDER BY bi.issue_date DESC, bi.id DESC",
+            f"ORDER BY bi.{date_col} DESC, bi.id DESC",
             tuple(params),
         )
         columns = ["Issue ID", "Student ID", "Student Name", "Book Title",

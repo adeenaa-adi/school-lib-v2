@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -210,17 +209,24 @@ class BooksPage(QWidget):
         layout.addWidget(self.status_label)
 
     # -- Data --------------------------------------------------------------
-    def refresh(self):
+    def _current_filters(self):
         status_map = {"Active": "ACTIVE", "Inactive": "INACTIVE"}
         status = status_map.get(self.status_filter.currentText())
         avail_text = self.avail_filter.currentText()
         availability = {"In Stock": "available", "Issued": "issued"}.get(avail_text)
+        return self.search_input.text(), status, availability
 
-        books = book_service.get_books(
-            search=self.search_input.text(),
-            status=status,
-            availability=availability,
-        )
+    def refresh(self):
+        search, status, availability = self._current_filters()
+        try:
+            books = book_service.get_books(
+                search=search,
+                status=status,
+                availability=availability,
+            )
+        except ServiceError as exc:
+            theme.show_error(self, str(exc))
+            return
         # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
         # with a model/view if browsing all rows at once is needed.
         shown = books[:config.MAX_TABLE_ROWS]
@@ -303,24 +309,29 @@ class BooksPage(QWidget):
             self.main_window.refresh_all()
 
     def _edit_book(self, book):
-        fresh = book_service.get_book(book["id"])
+        try:
+            fresh = book_service.get_book(book["id"])
+        except ServiceError as exc:
+            theme.show_error(self, str(exc))
+            self.refresh()
+            return
+        if fresh is None:
+            theme.show_error(self, "Book not found. It may have been deleted.")
+            self.refresh()
+            return
         dialog = BookFormDialog(self, fresh)
         if dialog.exec() == QDialog.Accepted:
             theme.show_success(self, "Book updated successfully.")
             self.main_window.refresh_all()
 
     def _delete_book(self, book):
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Question)
-        box.setWindowTitle("Delete Book")
-        box.setText("Are you sure you want to permanently delete this book?")
-        box.setInformativeText("This action cannot be undone.")
-        delete_btn = box.addButton("Delete", QMessageBox.AcceptRole)
-        cancel_btn = box.addButton("Cancel", QMessageBox.RejectRole)
-        box.setDefaultButton(cancel_btn)
-        theme._style_message_box(box)
-        box.exec()
-        if box.clickedButton() is not delete_btn:
+        if not theme.confirm(
+            self,
+            "Are you sure you want to permanently delete this book?\n\n"
+            "This action cannot be undone.",
+            title="Delete Book",
+            ok_text="Delete",
+        ):
             return
         try:
             book_service.delete_book(book["id"])
@@ -343,8 +354,11 @@ class BooksPage(QWidget):
             theme.show_error(self, str(exc))
 
     def _export_excel(self):
+        search, status, availability = self._current_filters()
         try:
-            books = book_service.get_books(search=self.search_input.text())
+            books = book_service.get_books(
+                search=search, status=status, availability=availability
+            )
         except ServiceError as exc:
             theme.show_error(self, str(exc))
             return

@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import utils
+from app import config, utils
 from services import ServiceError, book_service, issue_service, student_service
 from app.config import DEFAULT_SETTINGS
 from ui import theme
@@ -227,6 +227,9 @@ class IssueBookPage(QWidget):
         self.student_card_label.setText("No student selected.")
         self.book_card.setVisible(False)
         self.book_card_label.setText("No book selected.")
+        today = QDate.currentDate()
+        self.issue_date.setDate(today)
+        self.due_date.setDate(today.addDays(self.default_due_days))
         self._reload_students()
         self._reload_books()
         self._update_issue_enabled()
@@ -237,15 +240,17 @@ class IssueBookPage(QWidget):
         except ServiceError:
             logger.exception("Failed to load students")
             return
-        self._students = students
-        self.student_table.setRowCount(0)
-        for st in students:
-            r = self.student_table.rowCount()
-            self.student_table.insertRow(r)
+        # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
+        # with a model/view if browsing all rows at once is needed.
+        self._students = students[:config.MAX_TABLE_ROWS]
+        self.student_table.setUpdatesEnabled(False)
+        self.student_table.setRowCount(len(self._students))
+        for r, st in enumerate(self._students):
             self.student_table.setItem(r, 0, QTableWidgetItem(st.get("student_code") or ""))
             self.student_table.setItem(r, 1, QTableWidgetItem(st.get("name") or ""))
             self.student_table.setItem(r, 2, QTableWidgetItem(st.get("class_name") or ""))
             self.student_table.setItem(r, 3, QTableWidgetItem(st.get("division") or ""))
+        self.student_table.setUpdatesEnabled(True)
         self.student_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
 
     def _reload_books(self):
@@ -254,17 +259,19 @@ class IssueBookPage(QWidget):
         except ServiceError:
             logger.exception("Failed to load books")
             return
-        self._books = books
-        self.book_table.setRowCount(0)
-        for b in books:
-            r = self.book_table.rowCount()
-            self.book_table.insertRow(r)
+        # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
+        # with a model/view if browsing all rows at once is needed.
+        self._books = books[:config.MAX_TABLE_ROWS]
+        self.book_table.setUpdatesEnabled(False)
+        self.book_table.setRowCount(len(self._books))
+        for r, b in enumerate(self._books):
             self.book_table.setItem(r, 0, QTableWidgetItem(b.get("title") or ""))
             self.book_table.setItem(r, 1, QTableWidgetItem(b.get("author") or ""))
             self.book_table.setItem(r, 2, QTableWidgetItem(b.get("category") or ""))
             self.book_table.setItem(
                 r, 3, QTableWidgetItem(str(b.get("available_quantity", 0)))
             )
+        self.book_table.setUpdatesEnabled(True)
         self.book_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
 
     # -- Selection handlers ------------------------------------------------
@@ -343,6 +350,5 @@ class IssueBookPage(QWidget):
             theme.show_success(self, "Book issued successfully.")
             self.remarks.clear()
             self.main_window.refresh_all()
-            self.refresh()
         except ServiceError as exc:
             theme.show_error(self, str(exc))

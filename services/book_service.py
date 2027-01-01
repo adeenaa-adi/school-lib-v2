@@ -95,7 +95,7 @@ def add_book(data: dict) -> int:
             "A book with this title, author, and category already exists."
         )
 
-    book_key = _compute_book_key(title, data.get("author"), data.get("category"))
+    book_key = utils.compute_book_key(title, data.get("author"), data.get("category"))
     status = data.get("status")
     if status not in (config.STATUS_ACTIVE, config.STATUS_INACTIVE):
         status = config.STATUS_ACTIVE
@@ -157,7 +157,7 @@ def update_book(book_id: int, data: dict) -> None:
 
     author = (data.get("author") or "").strip() or None
     category = (data.get("category") or "").strip() or None
-    book_key = _compute_book_key(title, author, category)
+    book_key = utils.compute_book_key(title, author, category)
 
     # Absent key = keep current value; present (possibly empty) = set/clear it.
     if "stock_no" in data:
@@ -245,7 +245,7 @@ def get_issued_count(book_id: int) -> int:
 def find_by_normalized_key(title: str, author: str = None,
                            category: str = None) -> dict | None:
     """Return an existing book matching the normalized composite key, or None."""
-    key = _compute_book_key(title, author, category)
+    key = utils.compute_book_key(title, author, category)
     if not key:
         return None
     try:
@@ -302,7 +302,7 @@ def import_books_batch(books: list[dict]) -> dict:
                                     "Total quantity cannot be negative."))
                     continue
 
-                key = _compute_book_key(title, author, category)
+                key = utils.compute_book_key(title, author, category)
                 existing_book = existing.get(key)
 
                 has_price = bool(data.get("has_price"))
@@ -392,15 +392,6 @@ def import_books_batch(books: list[dict]) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _compute_book_key(title: str, author: str = None,
-                      category: str = None) -> str:
-    """Build the normalized unique key for a book."""
-    parts = [
-        utils.normalize_key(title or ""),
-        utils.normalize_key(author or ""),
-        utils.normalize_key(category or ""),
-    ]
-    return "|".join(parts)
 def _parse_price(value) -> float:
     if value is None or str(value).strip() == "":
         return 0.0

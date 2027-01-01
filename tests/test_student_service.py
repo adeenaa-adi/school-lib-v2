@@ -63,6 +63,15 @@ class TestStudentService:
         assert result["imported"] == 0
         assert len(student_service.get_students()) == 1
 
+    def test_import_batch_handles_duplicate_new_codes(self, fresh_db):
+        result = student_service.import_students_batch([
+            {"student_code": "DUP1", "name": "Alice", "class_name": "10", "division": "A"},
+            {"student_code": "dup1", "name": "Alice", "class_name": "10", "division": "a"},
+        ])
+        assert result["imported"] == 1
+        assert result["skipped"] == 1
+        assert result["errors"] == 0
+
     def test_search_by_name(self, fresh_db):
         student_service.add_student({"student_code": "S1", "name": "Alpha"})
         student_service.add_student({"student_code": "S2", "name": "Beta"})

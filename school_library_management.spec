@@ -19,7 +19,6 @@ datas = [
 # Hidden imports
 # ---------------------------------------------------------------------------
 hiddenimports = []
-hiddenimports += collect_submodules("PySide6")
 hiddenimports += collect_submodules("openpyxl")
 
 # ---------------------------------------------------------------------------
