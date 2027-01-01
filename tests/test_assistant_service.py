@@ -268,3 +268,163 @@ def test_quick_add_book_and_student_bare_and_parsed(fresh_db):
     # Duplicate student code fails gracefully
     dup_s = assistant_service.execute_action(parsed_stu.pending_action)
     assert dup_s.ok is False
+
+
+def test_book_search_and_recommendation_export_columns_align(fresh_db, sample_student):
+    from services import issue_service
+
+    b1 = book_service.add_book(
+        {
+            "title": "Alpha Guide",
+            "author": "Alice",
+            "category": "Computer Science",
+            "total_quantity": 7,
+            "price": 325.5,
+            "stock_no": "STK-77",
+        }
+    )
+    b2 = book_service.add_book(
+        {
+            "title": "Beta Guide",
+            "author": "Bob",
+            "category": "Computer Science",
+            "total_quantity": 3,
+            "price": 199.0,
+            "stock_no": "STK-88",
+        }
+    )
+    issue_service.issue_book(sample_student["id"], b1, "2026-07-01", "2026-07-08")
+    issue_service.issue_book(sample_student["id"], b2, "2026-07-01", "2026-07-08")
+
+    search = assistant_service.handle_query("Alpha Guide")
+    assert len(search.export_rows) == 1
+    vals = list(search.export_rows[0].values())
+    assert len(vals) == len(search.export_columns) == 8
+    assert vals[0] == b1
+    assert vals[1] == "Alpha Guide"
+    assert vals[2] == "Alice"
+    assert vals[3] == "Computer Science"
+    assert vals[4] == 7
+    assert vals[5] == 6
+    assert vals[6] == "STK-77"
+    assert float(vals[7]) == 325.5
+
+    rec = assistant_service.handle_query("recommend books like Alpha Guide")
+    assert len(rec.export_rows) >= 1
+    rec_vals = list(rec.export_rows[0].values())
+    assert len(rec_vals) == len(rec.export_columns) == 5
+
+
+def test_class_division_a_filter_works(fresh_db, sample_book, sample_student):
+    from services import issue_service
+
+    s_b = student_service.add_student(
+        {"student_code": "STU002", "name": "DivB Student", "class_name": "10", "division": "B"}
+    )
+    issue_service.issue_book(sample_student["id"], sample_book["id"], "2020-01-01", "2020-01-08")
+    issue_service.issue_book(s_b, sample_book["id"], "2020-01-01", "2020-01-08")
+
+    ov = assistant_service.handle_query("overdue books class 10 A")
+    assert len(ov.rows) == 1
+    assert ov.rows[0]["student_code"] == "STU001"
+
+    notice = assistant_service.handle_query("draft overdue notice for class 10 A")
+    assert notice.copy_text is not None
+    assert "Rahul" in notice.copy_text
+    assert "DivB Student" not in notice.copy_text
+
+
+def test_write_parsers_handle_articles_typos_greedy_to_and_read_give_me(
+    fresh_db, sample_book, sample_student
+):
+    from services import issue_service
+
+    add_a = assistant_service.handle_query("add a book Clean Code")
+    assert add_a.pending_action is not None
+    assert add_a.pending_action.kind == "add_book"
+    assert add_a.pending_action.fields["title"] == "Clean Code"
+
+    add_new = assistant_service.handle_query("add new student STU077 Maya class 7 A")
+    assert add_new.pending_action is not None
+    assert add_new.pending_action.kind == "add_student"
+    assert add_new.pending_action.fields["student_code"] == "STU077"
+    assert add_new.pending_action.fields["name"] == "Maya"
+    assert add_new.pending_action.fields["class_name"] == "7"
+    assert add_new.pending_action.fields["division"] == "A"
+
+    typo_issue = assistant_service.handle_query("issu Mathematics to STU001")
+    assert typo_issue.pending_action is not None
+    assert typo_issue.pending_action.kind == "issue"
+
+    book_service.add_book(
+        {"title": "Guide to Python", "author": "Guido", "category": "Computer Science", "total_quantity": 2}
+    )
+    greedy = assistant_service.handle_query("issue Guide to Python to STU001")
+    assert greedy.pending_action is not None
+    assert greedy.pending_action.kind == "issue"
+    assert "Guide to Python" in greedy.pending_action.fields["book_label"]
+
+    issue_service.issue_book(sample_student["id"], sample_book["id"], "2020-01-01", "2020-01-08")
+    typo_ret = assistant_service.handle_query("retrn STU001")
+    assert typo_ret.pending_action is not None
+    assert typo_ret.pending_action.kind == "return"
+
+    read_ov = assistant_service.handle_query("give me overdue books")
+    assert read_ov.pending_action is None
+    assert len(read_ov.rows) == 1
+
+    read_sum = assistant_service.handle_query("give me today summary")
+    assert read_sum.pending_action is None
+    assert "Total Books" in read_sum.reply
+
+
+def test_possessive_return_with_book_title(fresh_db, sample_book, sample_student):
+    from services import issue_service
+
+    issue_service.issue_book(sample_student["id"], sample_book["id"], "2026-07-01", "2026-07-08")
+
+    r1 = assistant_service.handle_query("return STU001's Mathematics book")
+    assert r1.pending_action is not None
+    assert r1.pending_action.kind == "return"
+
+    r2 = assistant_service.handle_query("return Rahul's Mathematics")
+    assert r2.pending_action is not None
+    assert r2.pending_action.kind == "return"
+
+
+def test_recommendations_skip_blank_category_and_author_fallback(fresh_db):
+    book_service.add_book({"title": "Unclassified One", "total_quantity": 2})
+    book_service.add_book({"title": "Unclassified Two", "total_quantity": 2})
+
+    rec = assistant_service.handle_query("recommend books like Unclassified One")
+    assert not any(r["title"] == "Unclassified Two" for r in rec.rows)
+
+
+def test_student_history_not_broken_by_has_substring_in_name(fresh_db, sample_book):
+    from services import issue_service
+
+    sid = student_service.add_student(
+        {"student_code": "STU088", "name": "Subhash", "class_name": "9", "division": "A"}
+    )
+    iid = issue_service.issue_book(sid, sample_book["id"], "2026-07-01", "2026-07-08")
+    issue_service.return_book(iid, "2026-07-05")
+
+    res = assistant_service.handle_query("history of Subhash")
+    assert any(r["status"] == "RETURNED" for r in res.rows)
+
+
+def test_quoted_destructive_blocked_and_how_to_help_reachable(fresh_db, sample_student):
+    for prompt in ('"delete" STU001', "run promotion"):
+        res = assistant_service.handle_query(prompt)
+        assert res.pending_action is None
+        assert "disabled" in res.reply.lower() or "cannot" in res.reply.lower()
+
+    h_restore = assistant_service.handle_query("how do I restore backup")
+    assert h_restore.pending_action is None
+    assert "disabled" not in h_restore.reply.lower()
+    assert "settings" in h_restore.reply.lower()
+
+    h_promote = assistant_service.handle_query("how do I promote students")
+    assert h_promote.pending_action is None
+    assert "disabled" not in h_promote.reply.lower()
+    assert "student management" in h_promote.reply.lower()

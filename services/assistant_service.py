@@ -96,6 +96,7 @@ _DESTRUCTIVE_VERBS = {
     "drop": ("Deleting database data is disabled in chat for safety.", (6, "Open Settings")),
     "restore": ("Restoring a backup is disabled in chat for safety. Use Settings → Backup & Restore.", (6, "Open Settings")),
     "promote": ("Year-end class promotion is disabled in chat for safety. Use Student Management → Year-End Promotion.", (2, "Open Students")),
+    "promotion": ("Year-end class promotion is disabled in chat for safety. Use Student Management → Year-End Promotion.", (2, "Open Students")),
     "rollover": ("Year-end rollover is disabled in chat for safety. Use Student Management → Year-End Promotion.", (2, "Open Students")),
     "graduate": ("Graduating classes is disabled in chat for safety. Use Student Management → Year-End Promotion.", (2, "Open Students")),
 }
@@ -379,7 +380,8 @@ def _check_safety_block(norm_text: str) -> AssistantResponse | None:
             nav_target=(6, "Open Settings"),
         )
 
-    tokens = norm_text.split()
+    unquoted_norm = re.sub(r"['\"]", "", norm_text).lower()
+    tokens = unquoted_norm.split()
     for verb, (msg, target) in _DESTRUCTIVE_VERBS.items():
         if verb in tokens:
             if verb in ("delete", "remove"):
@@ -408,11 +410,18 @@ def _extract_class_division(text: str) -> tuple[str | None, str | None]:
     if m_cls:
         class_name = m_cls.group(1).strip()
         rest = text[m_cls.end():]
-        m_div = re.match(r"\s+(?:div(?:ision)?\s+)?([A-Za-z])\b", rest, re.IGNORECASE)
-        if m_div and m_div.group(1).lower() not in ("a", "i"):
-            division = m_div.group(1).upper()
-        elif m_div and re.match(r"\s+div(?:ision)?\s+[A-Za-z]\b", rest, re.IGNORECASE):
-            division = m_div.group(1).upper()
+        m_div_explicit = re.match(r"\s+div(?:ision)?\s+([A-Za-z])\b", rest, re.IGNORECASE)
+        if m_div_explicit:
+            division = m_div_explicit.group(1).upper()
+        else:
+            m_div = re.match(r"\s+([A-Za-z])\b(\s+\w+)?", rest)
+            if m_div:
+                letter = m_div.group(1)
+                followed = bool(m_div.group(2))
+                # Ignore lowercase articles like "class 10 a book", but accept
+                # "class 10 A" and trailing "class 10 a".
+                if letter.isupper() or not (letter.lower() in ("a", "i") and followed):
+                    division = letter.upper()
     if division is None:
         m_div2 = re.search(r"\bdiv(?:ision)?\s+([A-Za-z])\b", text, re.IGNORECASE)
         if m_div2:
@@ -669,7 +678,8 @@ def _handle_student_lookup(raw_text: str, norm_text: str) -> AssistantResponse:
     st = students[0]
     history = student_service.get_student_history(st["id"])
     active = [h for h in history if h.get("status") == "ISSUED"]
-    show_rows = active if ("have" in norm_text or "has" in norm_text or "pending" in norm_text) else history
+    norm_tokens = set(norm_text.split())
+    show_rows = active if (norm_tokens & {"have", "has", "pending"}) else history
     cls = f"{st.get('class_name') or '-'} {st.get('division') or ''}".strip()
     reply = (
         f"{st['name']} ({st['student_code']}) · Class {cls} · Status: {st['status']}\n"
@@ -830,15 +840,26 @@ def _handle_recommendations(raw_text: str, norm_text: str) -> AssistantResponse:
         pass
 
     # 2) Fallback: same category or author when issue history is sparse.
-    if len(recs) < 5:
+    seed_category = (seed.get("category") or "").strip()
+    seed_author = (seed.get("author") or "").strip()
+    if len(recs) < 5 and (seed_category or seed_author):
+        fb_clauses = ["status = 'ACTIVE'", "available_quantity > 0", "id != ?"]
+        fb_params: list = [seed["id"]]
+        match_parts = []
+        if seed_category:
+            match_parts.append("LOWER(COALESCE(category, '')) = LOWER(?)")
+            fb_params.append(seed_category)
+        if seed_author:
+            match_parts.append("LOWER(COALESCE(author, '')) = LOWER(?)")
+            fb_params.append(seed_author)
+        fb_clauses.append("(" + " OR ".join(match_parts) + ")")
+        fb_params.append(MAX_PREVIEW_ROWS)
         try:
             fallback = database.fetch_all(
                 "SELECT id, title, author, category, available_quantity, 0 AS score "
-                "FROM books WHERE status = 'ACTIVE' AND available_quantity > 0 "
-                "AND id != ? AND (LOWER(COALESCE(category, '')) = LOWER(?) "
-                "OR LOWER(COALESCE(author, '')) = LOWER(?)) "
+                f"FROM books WHERE {' AND '.join(fb_clauses)} "
                 "ORDER BY title ASC LIMIT ?",
-                (seed["id"], seed.get("category") or "", seed.get("author") or "", MAX_PREVIEW_ROWS),
+                tuple(fb_params),
             )
             for r in fallback:
                 d = dict(r)
@@ -860,7 +881,16 @@ def _handle_recommendations(raw_text: str, norm_text: str) -> AssistantResponse:
         row_keys=["title", "author", "category", "available_quantity"],
         export_title=f"Recommendations - {seed['title']}",
         export_columns=["ID", "Title", "Author", "Category", "Available Qty"],
-        export_rows=recs,
+        export_rows=[
+            {
+                "id": r.get("id"),
+                "title": r.get("title"),
+                "author": r.get("author"),
+                "category": r.get("category"),
+                "available_quantity": r.get("available_quantity"),
+            }
+            for r in recs
+        ],
         nav_target=(1, "Open Books"),
     )
 
@@ -937,7 +967,19 @@ def _handle_book_search(raw_text: str, norm_text: str) -> AssistantResponse:
         row_keys=["title", "author", "category", "available_quantity"],
         export_title=f"Books - {term}",
         export_columns=["ID", "Title", "Author", "Category", "Total Qty", "Available Qty", "Stock No", "Price"],
-        export_rows=books,
+        export_rows=[
+            {
+                "id": b.get("id"),
+                "title": b.get("title"),
+                "author": b.get("author"),
+                "category": b.get("category"),
+                "total_quantity": b.get("total_quantity", 0),
+                "available_quantity": b.get("available_quantity", 0),
+                "stock_no": b.get("stock_no") or "",
+                "price": b.get("price", 0.0),
+            }
+            for b in books
+        ],
         nav_target=(1, "Open Books"),
     )
 
@@ -986,10 +1028,16 @@ def _make_return_action(rec: dict) -> PendingAction:
     )
 
 
+def _strip_leading_tokens(raw_text: str, count: int) -> str:
+    tokens = raw_text.strip().split()
+    return " ".join(tokens[count:]).strip()
+
+
 def _handle_issue_intent(raw_text: str) -> AssistantResponse:
+    body = _strip_leading_tokens(raw_text, 1)
     m = re.match(
-        r"^\s*(?:issue|isue|lend|give)\s+(.+?)\s+(?:to|for)\s+(.+?)\s*$",
-        raw_text,
+        r"^(.+)\s+(?:to|for)\s+(.+?)\s*$",
+        body,
         re.IGNORECASE,
     )
     book_part = student_part = ""
@@ -999,8 +1047,8 @@ def _handle_issue_intent(raw_text: str) -> AssistantResponse:
     else:
         # Handle reversed: "give STU001 Mathematics"
         m_rev = re.match(
-            r"^\s*(?:issue|isue|lend|give)\s+([A-Za-z]{2,}\d+|[A-Za-z]+-\d+)\s+(.+?)\s*$",
-            raw_text,
+            r"^([A-Za-z]{2,}\d+|[A-Za-z]+-\d+)\s+(.+?)\s*$",
+            body,
             re.IGNORECASE,
         )
         if m_rev:
@@ -1066,9 +1114,10 @@ def _handle_issue_intent(raw_text: str) -> AssistantResponse:
 
 
 def _handle_return_intent(raw_text: str) -> AssistantResponse:
+    body_all = _strip_leading_tokens(raw_text, 1)
     m_from = re.match(
-        r"^\s*(?:return|retun|retrun)\s+(.+?)\s+from\s+(.+?)\s*$",
-        raw_text,
+        r"^(.+)\s+from\s+(.+?)\s*$",
+        body_all,
         re.IGNORECASE,
     )
     student_query = ""
@@ -1077,12 +1126,12 @@ def _handle_return_intent(raw_text: str) -> AssistantResponse:
         book_query = re.sub(r"\bbooks?\b", "", m_from.group(1), flags=re.IGNORECASE).strip(" '\"?.")
         student_query = m_from.group(2).strip(" '\"?.")
     else:
-        body = re.sub(r"^\s*(?:return|retun|retrun)\s+", "", raw_text, flags=re.IGNORECASE).strip()
-        body = re.sub(r"'s\s+books?\b|\bbooks?\b", "", body, flags=re.IGNORECASE).strip(" '\"?.")
+        body = re.sub(r"'s\b|\bbooks?\b", " ", body_all, flags=re.IGNORECASE).strip(" '\"?.")
+        body = " ".join(body.split())
         code = _extract_student_code(body)
         if code:
             student_query = code
-            rest = re.sub(re.escape(code), "", body, flags=re.IGNORECASE).strip()
+            rest = re.sub(re.escape(code), "", body, flags=re.IGNORECASE).strip(" '\"?.")
             book_query = rest
         else:
             student_query = body
@@ -1146,13 +1195,8 @@ def _handle_return_intent(raw_text: str) -> AssistantResponse:
     )
 
 
-def _handle_add_book_intent(raw_text: str) -> AssistantResponse:
-    body = re.sub(
-        r"^\s*(?:add|create)\s+(?:a\s+|new\s+)?book\b",
-        "",
-        raw_text,
-        flags=re.IGNORECASE,
-    ).strip()
+def _handle_add_book_intent(raw_text: str, prefix_tokens: int = 2) -> AssistantResponse:
+    body = _strip_leading_tokens(raw_text, prefix_tokens)
 
     fields = {
         "title": "",
@@ -1200,13 +1244,8 @@ def _handle_add_book_intent(raw_text: str) -> AssistantResponse:
     )
 
 
-def _handle_add_student_intent(raw_text: str) -> AssistantResponse:
-    body = re.sub(
-        r"^\s*(?:add|create)\s+(?:a\s+|new\s+)?student\b",
-        "",
-        raw_text,
-        flags=re.IGNORECASE,
-    ).strip()
+def _handle_add_student_intent(raw_text: str, prefix_tokens: int = 2) -> AssistantResponse:
+    body = _strip_leading_tokens(raw_text, prefix_tokens)
 
     fields = {
         "student_code": "",
@@ -1328,28 +1367,59 @@ def handle_query(text: str) -> AssistantResponse:
         )
 
     norm = normalize_query(raw)
+    tokens = set(norm.split())
+    norm_words = norm.split()
+
+    # Informational help queries are safe even when mentioning restore/promote.
+    if (
+        "how do i" in norm
+        or "how to" in norm
+        or "where are" in norm
+        or ("help" in tokens and len(norm_words) <= 4)
+    ):
+        return _handle_help(norm)
+
     blocked = _check_safety_block(norm)
     if blocked is not None:
         return blocked
 
-    tokens = set(norm.split())
-    first_words = norm.split()[:2]
-
     # 1) Write intents (always staged behind PendingAction or choices).
-    if first_words and first_words[0] in ("add", "create") and len(first_words) >= 2:
-        if first_words[1] in ("book", "books"):
-            return _handle_add_book_intent(raw)
-        if first_words[1] in ("student", "students"):
-            return _handle_add_student_intent(raw)
+    if norm_words and norm_words[0] in ("add", "create") and len(norm_words) >= 2:
+        noun_idx = 1
+        if norm_words[1] in ("a", "new") and len(norm_words) >= 3:
+            noun_idx = 2
+        if norm_words[noun_idx] in ("book", "books"):
+            return _handle_add_book_intent(raw, prefix_tokens=noun_idx + 1)
+        if norm_words[noun_idx] in ("student", "students"):
+            return _handle_add_student_intent(raw, prefix_tokens=noun_idx + 1)
 
-    if first_words and first_words[0] in ("issue", "lend", "give") and "most" not in tokens:
+    read_hint_tokens = {
+        "overdue", "summary", "stats", "dashboard", "pending",
+        "notice", "reminder", "low", "popular", "most",
+    }
+    if (
+        norm_words
+        and norm_words[0] in ("issue", "lend", "give")
+        and "most" not in tokens
+        and not (
+            norm_words[0] == "give"
+            and "to" not in tokens
+            and (tokens & read_hint_tokens)
+        )
+    ):
         return _handle_issue_intent(raw)
 
-    if first_words and first_words[0] == "return" and "pending" not in tokens and "returns" not in first_words:
+    if (
+        norm_words
+        and norm_words[0] == "return"
+        and "pending" not in tokens
+        and "overdue" not in tokens
+        and (len(norm_words) < 2 or norm_words[1] != "returns")
+    ):
         return _handle_return_intent(raw)
 
     # 2) Read intents in priority order.
-    if ("notice" in tokens or "reminder" in tokens) and ("overdue" in tokens or "draft" in tokens or "write" in tokens or "create" in tokens or "notice" in tokens or "reminder" in tokens):
+    if "notice" in tokens or "reminder" in tokens:
         return _handle_overdue_notice(norm)
 
     if "overdue" in tokens:
