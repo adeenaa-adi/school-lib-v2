@@ -229,3 +229,208 @@ An offline desktop application for managing school library operations built with
 - **How to fix:** Update `BUILD.md` line 59 to `C:\Program Files\School Library Management System\`.
 - **Verification:** Review `BUILD.md` vs `installer.iss`.
 - **Status:** Fixed & Verified
+
+
+---
+
+# Round 2 — Deep Parallel Codebase Audit (27 Verified Bugs)
+
+**Date:** 2027-01-02  
+**Method:** 4 parallel read-only domain audit agents (Core & Database, Business Services, IO & Packaging, UI & Threading) + live Python/SQLite/PySide6/openpyxl reproduction harness.
+
+## Round 2 Summary Status Table
+
+| # | Severity | Bug | Primary File(s) | Status |
+|---|---|---|---|---|
+| 1 | P0 Critical | `run_worker()` drops `finished`/`error` signals (10/10 reproduced), freezing UI & cursor | `ui/workers.py` | Fixed & Verified |
+| 2 | P0 Critical | GUI Restore Backup fails on Windows due to cross-thread `close_connections()` | `app/database.py`, `services/backup_service.py` | Fixed & Verified |
+| 3 | P0 Critical | `QTableView::item` stylesheet hides selection highlight & overdue `#FEF2F2` tint | `ui/theme.py`, `ui/table_helpers.py` | Fixed & Verified |
+| 4 | P0 Critical | `stock_no` Excel header silently erases `stock_no` on import | `services/excel_service.py` | Fixed & Verified |
+| 5 | P0 Critical | `closeEvent` races with active background workers & closes their DB handles | `ui/main_window.py`, `main.py`, `ui/workers.py` | Fixed & Verified |
+| 6 | P1 High | Absent/blank `Total Quantity` in Excel import silently zeroes existing books | `services/excel_service.py`, `services/book_service.py` | Fixed & Verified |
+| 7 | P1 High | Restoring a read-only `.db` backup permanently breaks live DB & fails rollback | `services/backup_service.py` | Fixed & Verified |
+| 8 | P1 High | XML-illegal control characters crash all Excel exports & leak temp file | `services/excel_service.py` | Fixed & Verified |
+| 9 | P1 High | `IssueBookPage` stale selection on search; selection slots use `currentIndex()` | `ui/issue_book_page.py`, `ui/return_book_page.py`, `ui/reports_page.py` | Fixed & Verified |
+| 10 | P1 High | Invalid/empty `default_due_days` crashes Settings, Issue Book, and restore | `ui/settings_page.py`, `ui/issue_book_page.py`, `ui/main_window.py` | Fixed & Verified |
+| 11 | P1 High | Unnormalized dates & whitespace `due_date` corrupt overdue checks & reports | `app/utils.py`, `app/validators.py`, `services/issue_service.py`, `services/report_service.py` | Fixed & Verified |
+| 12 | P1 High | `_migrate_v1_to_v2()` picks `INACTIVE` `min(id)` over `ACTIVE` duplicate | `app/database.py` | Fixed & Verified |
+| 13 | P1 High | `transaction()` lacks `BEGIN IMMEDIATE`; `return_book()` ignores `rowcount` & over-issued invariant | `app/database.py`, `services/issue_service.py` | Fixed & Verified |
+| 14 | P1 High | `get_books()`/`get_students()` drop alphabetically earlier rows on `search + limit` | `services/book_service.py`, `services/student_service.py` | Fixed & Verified |
+| 15 | P1 High | `import_students_batch()` duplicates legacy lowercase `student_code` rows | `services/student_service.py` | Fixed & Verified |
+| 16 | P1 High | `create_safety_backup()` fallback copies raw WAL DB; uncaught `OSError` in promotion | `services/backup_service.py`, `ui/students_page.py` | Fixed & Verified |
+| 17 | P1 High | `installer.iss` installs 64-bit exe in 32-bit mode (`Program Files (x86)`) | `installer.iss` | Fixed & Verified |
+| 18 | P2 Medium | Uncaught `ServiceError`/`DatabaseError` in UI dialogs & refresh slots | `ui/books_page.py`, `ui/students_page.py`, `ui/settings_page.py`, `ui/main_window.py`, `ui/issue_book_page.py` | Fixed & Verified |
+| 19 | P2 Medium | `import_books_batch()` ignores numeric `price=0` & crashes on non-string `stock_no` | `services/book_service.py` | Fixed & Verified |
+| 20 | P2 Medium | `promote_classes()` fails on untrimmed `class_name` & double-mutates duplicate `from_class` | `services/student_service.py` | Fixed & Verified |
+| 21 | P2 Medium | Formula round-trip (`=title`) lost, `#N/A` imported, dup headers overwrite, `1e20` `OverflowError` | `services/excel_service.py`, `app/validators.py` | Fixed & Verified |
+| 22 | P2 Medium | `auto_backup_on_exit()` leaks corrupt `.tmp`; `_remove_wal_sidecars()` swallows `OSError` | `services/backup_service.py` | Fixed & Verified |
+| 23 | P2 Medium | `get_students(division="a")` and `report_students(search="COMMERCE")` return `[]` | `services/student_service.py`, `services/report_service.py` | Fixed & Verified |
+| 24 | P2 Medium | Sort indicator desyncs on `refresh()`; `ActionButtonsDelegate` fires on drag-release | `ui/table_helpers.py`, `ui/books_page.py`, `ui/students_page.py`, `ui/return_book_page.py` | Fixed & Verified |
+| 25 | P2 Medium | Stale student history on `ReportsPage.refresh()`; blank `library_name` leaves stale brand | `ui/reports_page.py`, `ui/main_window.py` | Fixed & Verified |
+| 26 | P2 Medium | Splash obscures startup error; PRAGMA leak; migration DDL autocommit; `LOCALAPPDATA=""`; `compute_book_key` `\|` collision; `resolve_dir` spaces/`/`; `fts_phrase` `\x00`; `return_book` blank remarks | `main.py`, `app/database.py`, `app/config.py`, `app/utils.py`, `services/issue_service.py` | Fixed & Verified |
+| 27 | P2 Medium | `build_exe.bat` skips `.venv`; both `.bat` wipe `.venv\__pycache__`; `.spec` bundles `pandas`/`numpy`; `BUILD.md` outdated | `build_exe.bat`, `build_onefile.bat`, `school_library_management.spec`, `BUILD.md` | Fixed & Verified |
+
+---
+
+## Round 2 Detailed Bugs & Fix Plans
+
+### 1. `run_worker()` drops `finished`/`error` signals (P0)
+- **Location:** `ui/workers.py:47-84`
+- **Verified:** Dropped **10/10** callbacks in live PySide6 test.
+- **Root cause:** Local `worker = Worker(...)` uses Qt's default `autoDelete=True`; when `run()` finishes on the pool thread, C++ deletes `Worker` and destroys its unparented `WorkerSignals` before the queued signal runs on the main thread.
+- **Fix:** Set `self.setAutoDelete(False)`, retain active workers in module-level `_active_workers`, discard them in `_done`/`_error`, always call `restoreOverrideCursor()`, and guard `parent` with `shiboken6.isValid()`.
+- **Status:** Fixed & Verified
+
+### 2. GUI Restore Backup fails on Windows via cross-thread `close_connections()` (P0)
+- **Location:** `app/database.py:46-83`, `services/backup_service.py:206-222`, `ui/settings_page.py:249-255`
+- **Verified:** `ServiceError: Restore failed while replacing the database file. (cause=PermissionError(13, 'Access is denied'))`.
+- **Root cause:** `_thread_conn()` uses `check_same_thread=True`, so worker-thread `conn.close()` on the main thread's handle raises `ProgrammingError` (silently swallowed), leaving `library.db` locked and orphaning the handle from `_all_conns`.
+- **Fix:** Open cached connections with `check_same_thread=False`, track `_conn_generation` so `_thread_conn()` invalidates closed handles on every thread, and increment `_conn_generation` inside `close_connections()`.
+- **Status:** Fixed & Verified
+
+### 3. `QTableView::item` stylesheet hides selection & overdue tint (P0)
+- **Location:** `ui/theme.py:163-170`, `ui/return_book_page.py:76`
+- **Verified:** Selected row pixel `#FFFFFF` (expected `#DBEAFE`); overdue row pixel `#E5E7EB` (expected `#FEF2F2`).
+- **Root cause:** Styling `QTableView::item` without `:selected` overrides both `selection-background-color` and `Qt.BackgroundRole`.
+- **Fix:** Remove `QTableView::item` from the stylesheet rule (keep `QTableWidget::item`), and fill `Qt.BackgroundRole` inside `BadgeDelegate.paint` and `ActionButtonsDelegate.paint` when unselected.
+- **Status:** Fixed & Verified
+
+### 4. `stock_no` Excel header silently wipes `stock_no` (P0)
+- **Location:** `services/excel_service.py:135-137, 185-186`
+- **Verified:** Importing header `stock_no` with `"NEW-100"` overwrote `"OLD-99"` with `None`.
+- **Root cause:** `has_stock` checks `"stock_no"`, `_cell()` omits `"stock_no"`.
+- **Fix:** Add `"stock_no"` to the `_cell()` header list.
+- **Status:** Fixed & Verified
+
+### 5. `closeEvent` races with active background workers (P0)
+- **Location:** `ui/main_window.py:279-287`, `main.py:135-144`, `ui/workers.py:64-80`
+- **Root cause:** `closeEvent` never waits for `QThreadPool.globalInstance().waitForDone()`, and DB-mutating page workers pass `self` instead of `self.main_window`.
+- **Fix:** Wait for workers in `closeEvent` before `auto_backup_on_exit()`/`close_connections()`, retain `integrity_worker` safely with `isValid(window)`, and pass `self.main_window` for DB-mutating workers.
+- **Status:** Fixed & Verified
+
+### 6. Absent/blank `Total Quantity` zeroes existing books (P1)
+- **Location:** `services/excel_service.py:150-166`, `services/book_service.py:387-416`
+- **Verified:** Sheet without `Total Quantity` changed existing book quantity from `10` to `0`.
+- **Fix:** Track `has_quantity` in `import_books` and preserve `existing_book["total_quantity"]` when absent/blank on update.
+- **Status:** Fixed & Verified
+
+### 7. Read-only `.db` backup permanently breaks live DB on Windows (P1)
+- **Location:** `services/backup_service.py:209-243`
+- **Verified:** `live_db_now_readonly=True` after failed restore and failed rollback.
+- **Fix:** `os.chmod(temp_path, stat.S_IWRITE | stat.S_IREAD)` after copying backup, and ensure existing `DATABASE_PATH` is writable before `os.replace` in both step 3 and rollback.
+- **Status:** Fixed & Verified
+
+### 8. XML-illegal control characters crash Excel exports (P1)
+- **Location:** `services/excel_service.py:458-493`
+- **Verified:** `"Bad\x0bTitle"` raised `IllegalCharacterError`.
+- **Fix:** Strip `openpyxl.cell.cell.ILLEGAL_CHARACTERS_RE` from exported strings and catch `OpenpyxlException` as `ServiceError`.
+- **Status:** Fixed & Verified
+
+### 9. Stale `IssueBookPage` selection & `currentIndex()` selection bug (P1)
+- **Location:** `ui/issue_book_page.py:254-318`, `ui/return_book_page.py:231-271`, `ui/reports_page.py:288-291`
+- **Verified:** `stale_after_search=True`, `stale_after_clear=True`.
+- **Fix:** Reset `selected_student`/`selected_book` and cards in `_reload_students()`/`_reload_books()`; read `selectionModel().selectedRows()` instead of `currentIndex()` across all three pages.
+- **Status:** Fixed & Verified
+
+### 10. Invalid/empty `default_due_days` crashes Settings, Issue Book, and restore (P1)
+- **Location:** `ui/settings_page.py:157`, `ui/issue_book_page.py:42`, `ui/main_window.py:249`
+- **Verified:** `ValueError: invalid literal for int() with base 10: ''`.
+- **Fix:** Add `utils.get_int_setting(key, default, min_val, max_val)` and use it everywhere `default_due_days` is read.
+- **Status:** Fixed & Verified
+
+### 11. Unnormalized dates & whitespace `due_date` corrupt overdue checks & reports (P1)
+- **Location:** `app/utils.py:28-34`, `app/validators.py:107-135`, `services/issue_service.py:55-68`, `services/report_service.py:33-38, 252-284`
+- **Verified:** `due_date="   "` triggered `overdue_books == 1`; `"2026-07-01garbage"` passed validation.
+- **Fix:** Strict regex validation in `parse_date()`, reject falsy `0` in `validate_issue_dates`, canonicalize stored dates to `YYYY-MM-DD`, exclude `TRIM(due_date) = ''` in overdue SQL, strip `date_from`/`date_to` and compare `date_to + " 23:59:59"`.
+- **Status:** Fixed & Verified
+
+### 12. `_migrate_v1_to_v2()` picks `INACTIVE` duplicate over `ACTIVE` (P1)
+- **Location:** `app/database.py:217-301`
+- **Verified:** `surviving_status='INACTIVE'`, `dashboard={'total_books': 0, 'issued_books': 1}`.
+- **Fix:** Prefer `status == 'ACTIVE'` when picking `canonical` in `_migrate_v1_to_v2()`.
+- **Status:** Fixed & Verified
+
+### 13. `BEGIN IMMEDIATE`, `return_book()` `rowcount`, over-issued invariant, `LOST`/`DAMAGED` message (P1)
+- **Location:** `app/database.py:690-715`, `services/issue_service.py:104-126`
+- **Verified:** Returning 1 of 3 active copies on `total=2` inflated `available_quantity` to `1`.
+- **Fix:** Use explicit `BEGIN IMMEDIATE` in `transaction()`; check `updated.rowcount == 1`; recompute `available_quantity = MAX(0, total_quantity - remaining_issued)`; emit distinct error message for `LOST`/`DAMAGED`.
+- **Status:** Fixed & Verified
+
+### 14. `get_books()`/`get_students()` drop alphabetically earlier matches on `search + limit` (P1)
+- **Location:** `services/book_service.py:29-67`, `services/student_service.py:32-68`
+- **Verified:** `get_books(search="Math", limit=3)` dropped `"Algebra Math"`.
+- **Fix:** Always use `ORDER BY s.name ASC` in `student_service`; in `book_service`, probe FTS5 match count up to 5001 so ≤5000 matches sort in SQL alphabetically, and use `ORDER BY b.title ASC LIMIT ?` for 1–2 char `LIKE`.
+- **Status:** Fixed & Verified
+
+### 15. `import_students_batch()` duplicates legacy lowercase `student_code` rows (P1)
+- **Location:** `services/student_service.py:224-243`
+- **Verified:** Importing `"LEGACY1"` alongside `'legacy1'` inserted a duplicate row.
+- **Fix:** Query `WHERE UPPER(student_code) IN (...)`.
+- **Status:** Fixed & Verified
+
+### 16. `create_safety_backup()` fallback raw WAL copy & uncaught `OSError` in promotion (P1)
+- **Location:** `services/backup_service.py:42-82`, `ui/students_page.py:321-327`
+- **Fix:** Wrap `os.makedirs`/`shutil.copy2` in `ServiceError`, and call `database.close_connections()` before the fallback copy.
+- **Status:** Fixed & Verified
+
+### 17. `installer.iss` installs 64-bit exe in 32-bit mode (P1)
+- **Location:** `installer.iss:8-24`
+- **Fix:** Add `ArchitecturesAllowed=x64compatible` and `ArchitecturesInstallIn64BitMode=x64compatible`.
+- **Status:** Fixed & Verified
+
+### 18. Uncaught `ServiceError`/`DatabaseError` in UI dialogs & refresh slots (P2)
+- **Locations:** `ui/books_page.py:107`, `ui/students_page.py:163`, `ui/settings_page.py:154,168`, `ui/main_window.py:255-261`, `ui/issue_book_page.py:42`
+- **Fix:** Wrap all listed calls in `try/except (ServiceError, database.DatabaseError)`.
+- **Status:** Fixed & Verified
+
+### 19. `import_books_batch()` ignores numeric `price=0` & crashes on int `stock_no` (P2)
+- **Location:** `services/book_service.py:326-342`
+- **Verified:** `price_0_ignored=True`, `int_stock_AttributeError=True`.
+- **Fix:** Check `price_raw is not None` and convert `stock_no` via `str(...)` before `.strip()`.
+- **Status:** Fixed & Verified
+
+### 20. `promote_classes()` untrimmed `class_name` & duplicate `from_class` mappings (P2)
+- **Location:** `services/student_service.py:372-490`
+- **Verified:** Duplicate `"5"` mapping returned `{'promoted': 1, 'graduated': 1}` on the same student.
+- **Fix:** Group by `TRIM(s.class_name)` in `get_class_summary()`, reject duplicate `from_class` in `promote_classes()`, and match `TRIM(class_name) = ?`.
+- **Status:** Fixed & Verified
+
+### 21. Excel formula round-trip loss, `#N/A` literal text, dup headers, `1e20` `OverflowError` (P2)
+- **Location:** `services/excel_service.py:91-162, 492-493`, `app/validators.py:42-52`
+- **Verified:** `"=E=mc^2"` read back as `None`; `"#N/A"` imported literally; `validate_quantity("99999999999999999999")` passed.
+- **Fix:** Store leading `=` data strings as `data_type='s'`, treat Excel error tokens as empty, keep first column on duplicate headers, reject `bool` and quantities > `1_000_000_000`.
+- **Status:** Fixed & Verified
+
+### 22. `auto_backup_on_exit()` corrupt `.tmp` leak & silent `_remove_wal_sidecars()` (P2)
+- **Location:** `services/backup_service.py:121-145, 273-281`
+- **Verified:** Corrupt `.tmp` broke `auto_backup_on_exit()`.
+- **Fix:** Pre-remove and clean `tmp_dest` on `sqlite3.Error` (and partial `dest` in `backup_database`), and raise `ServiceError` in `_remove_wal_sidecars(strict=True)` during restore step 3.
+- **Status:** Fixed & Verified
+
+### 23. `get_students(division="a")` & `report_students(search="COMMERCE")` miss matches (P2)
+- **Location:** `services/student_service.py:28-30`, `services/report_service.py:139-147`
+- **Verified:** Both returned `[]`.
+- **Fix:** Filter `UPPER(TRIM(s.division)) = ?` in `get_students`; add `OR division LIKE ? ESCAPE '\'` in `report_students`.
+- **Status:** Fixed & Verified
+
+### 24. Sort indicator desync & `ActionButtonsDelegate` drag-release click (P2)
+- **Location:** `ui/table_helpers.py:48-51, 189-196`, `ui/books_page.py:217`, `ui/students_page.py:446`, `ui/return_book_page.py:227-229`
+- **Verified:** `refresh()` reverted row order while header arrow stayed on col 7 DESC.
+- **Fix:** Remember and re-apply sort state in `DictTableModel.set_rows()`, reset initial sort indicator to `-1`, track `MouseButtonPress` in `ActionButtonsDelegate`, and pass `rec` directly in `ReturnBookPage._return_record()`.
+- **Status:** Fixed & Verified
+
+### 25. Stale student history on `ReportsPage.refresh()` & blank `library_name` (P2)
+- **Location:** `ui/reports_page.py:222-286`, `ui/main_window.py:255-270`
+- **Fix:** Clear main table and disable Export in `ReportsPage._search_students()`; fall back to `"School Library"` / `"DVNS"` when empty in `MainWindow`.
+- **Status:** Fixed & Verified
+
+### 26. Core utility & startup edge bugs (P2)
+- **Locations:** `main.py:113-131`, `app/database.py:59-63, 120-126, 625-636`, `app/config.py:23-27`, `app/utils.py:107-151`, `services/issue_service.py:114`
+- **Verified:** `key_collide=True`, `resolve_dir_spaces=True`, `fts_nul_err=True`.
+- **Fix:** Close splash on startup error; wrap `_configure_connection()` in `try/except`; explicit `BEGIN`/`COMMIT`/`ROLLBACK` in `_run_migrations()`; `LOCALAPPDATA or Path.home()`; escape `\` and `|` in `compute_book_key()`; strip whitespace and leading `/\` in `resolve_dir()`; handle `0` and strip `\x00` in `fts_phrase()`/`like_pattern()`; trim/preserve blank `remarks` in `return_book()`.
+- **Status:** Fixed & Verified
+
+### 27. Build & packaging bugs (P2)
+- **Locations:** `build_exe.bat`, `build_onefile.bat`, `school_library_management.spec`, `BUILD.md`
+- **Fix:** Activate `.venv` in `build_exe.bat`; scope `__pycache__`/`.pyc` cleanup to `app services ui tests`; add `"pandas"`, `"numpy"` to `excludes` in `school_library_management.spec`; update `BUILD.md` single-file section.
+- **Status:** Fixed & Verified

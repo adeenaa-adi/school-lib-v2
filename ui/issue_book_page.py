@@ -37,7 +37,12 @@ class IssueBookPage(QWidget):
         self.selected_book = None
         self._students = []
         self._books = []
-        self.default_due_days = int(utils.get_setting("default_due_days", DEFAULT_SETTINGS["default_due_days"]))
+        self.default_due_days = utils.get_int_setting(
+            "default_due_days",
+            int(DEFAULT_SETTINGS["default_due_days"]),
+            1,
+            365,
+        )
         self._student_debounce = QTimer(self)
         self._student_debounce.setSingleShot(True)
         self._student_debounce.timeout.connect(self._reload_students)
@@ -267,6 +272,10 @@ class IssueBookPage(QWidget):
         # with a model/view if browsing all rows at once is needed.
         self._students = students[:config.MAX_TABLE_ROWS]
         self.student_model.set_rows(self._students)
+        self.selected_student = None
+        self.student_card.setVisible(False)
+        self.student_card_label.setText("No student selected.")
+        self._update_issue_enabled()
 
     def _reload_books(self):
         try:
@@ -280,12 +289,16 @@ class IssueBookPage(QWidget):
         # with a model/view if browsing all rows at once is needed.
         self._books = books[:config.MAX_TABLE_ROWS]
         self.book_model.set_rows(self._books)
+        self.selected_book = None
+        self.book_card.setVisible(False)
+        self.book_card_label.setText("No book selected.")
+        self._update_issue_enabled()
 
     # -- Selection handlers ------------------------------------------------
 
     def _on_student_selected(self, *_args):
-        idx = self.student_table.currentIndex()
-        row = idx.row() if idx.isValid() else -1
+        sel = self.student_table.selectionModel().selectedRows()
+        row = sel[0].row() if sel else -1
         if row < 0 or row >= len(self._students):
             self.selected_student = None
             self.student_card.setVisible(False)
@@ -309,8 +322,8 @@ class IssueBookPage(QWidget):
         self._update_issue_enabled()
 
     def _on_book_selected(self, *_args):
-        idx = self.book_table.currentIndex()
-        row = idx.row() if idx.isValid() else -1
+        sel = self.book_table.selectionModel().selectedRows()
+        row = sel[0].row() if sel else -1
         if row < 0 or row >= len(self._books):
             self.selected_book = None
             self.book_card.setVisible(False)

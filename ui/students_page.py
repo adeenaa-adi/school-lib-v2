@@ -165,7 +165,11 @@ class StudentHistoryDialog(QDialog):
         table.setEditTriggers(QTableWidget.NoEditTriggers)
         layout.addWidget(table)
 
-        history = student_service.get_student_history(student["id"])
+        try:
+            history = student_service.get_student_history(student["id"])
+        except ServiceError as exc:
+            history = []
+            layout.addWidget(QLabel(f"Unable to load history: {exc}"))
         if not history:
             layout.addWidget(QLabel("This student has no issue history yet."))
         for rec in history:
@@ -331,7 +335,7 @@ class YearEndPromotionDialog(QDialog):
         safety_path = None
         try:
             safety_path = backup_service.create_safety_backup("auto_before_promotion")
-        except ServiceError as exc:
+        except (ServiceError, OSError) as exc:
             self.error_label.setText(f"Could not create safety backup: {exc}")
             return
 
@@ -458,6 +462,7 @@ class StudentsPage(QWidget):
         self.table.setItemDelegateForColumn(5, self.actions_delegate)
         header = self.table.horizontalHeader()
         header.setDefaultAlignment(Qt.AlignCenter)
+        header.setSortIndicator(-1, Qt.AscendingOrder)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         for col, width in ((0, 150), (2, 120), (3, 100), (4, 130), (5, 280)):
             header.setSectionResizeMode(col, QHeaderView.Fixed)
@@ -582,7 +587,7 @@ class StudentsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self, excel_service.import_students, on_ok, on_err, path)
+        run_worker(self.main_window or self, excel_service.import_students, on_ok, on_err, path)
 
     def _export_excel(self):
         status_map = {"Active": "ACTIVE", "Inactive": "INACTIVE"}

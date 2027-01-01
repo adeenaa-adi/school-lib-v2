@@ -21,7 +21,7 @@ def get_app_data_dir() -> str:
     backups). Uses %LOCALAPPDATA% when frozen, or the project root in
     development so existing data is reused."""
     if getattr(sys, "frozen", False):
-        base = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         app_dir = base / "School Library Management System"
         app_dir.mkdir(parents=True, exist_ok=True)
         return str(app_dir)

@@ -25,6 +25,12 @@ def issue_book(student_id: int, book_id: int, issue_date: str,
     if not date_check:
         raise ServiceError(date_check.message)
 
+    issue_date = utils.parse_date(issue_date).strftime(utils.DATE_FORMAT)
+    if due_date is not None and str(due_date).strip() != "":
+        due_date = utils.parse_date(due_date).strftime(utils.DATE_FORMAT)
+    else:
+        due_date = None
+
     now = utils.now_timestamp()
     try:
         with database.transaction() as conn:
@@ -107,7 +113,11 @@ def return_book(issue_id: int, return_date: str, remarks: str = None) -> None:
             if issue is None:
                 raise ServiceError("Issue record not found.")
             if issue["status"] != "ISSUED":
-                raise ServiceError("This book has already been returned.")
+                if issue["status"] == "RETURNED":
+                    raise ServiceError("This book has already been returned.")
+                raise ServiceError(
+                    f"This issue record is marked {issue['status']} and cannot be returned."
+                )
 
             date_check = validators.validate_return_date(
                 issue["issue_date"], return_date
@@ -115,18 +125,28 @@ def return_book(issue_id: int, return_date: str, remarks: str = None) -> None:
             if not date_check:
                 raise ServiceError(date_check.message)
 
-            new_remarks = remarks if remarks is not None else issue["remarks"]
-            conn.execute(
+            canon_return = utils.parse_date(return_date).strftime(utils.DATE_FORMAT)
+            trimmed_remarks = "" if remarks is None else str(remarks).strip()
+            new_remarks = trimmed_remarks if trimmed_remarks else issue["remarks"]
+            updated = conn.execute(
                 "UPDATE book_issues SET status = 'RETURNED', return_date = ?, "
                 "remarks = ?, updated_at = ? WHERE id = ? AND status = 'ISSUED'",
-                (return_date, new_remarks, now, issue_id),
+                (canon_return, new_remarks, now, issue_id),
             )
+            if updated.rowcount != 1:
+                raise ServiceError("This book has already been returned.")
 
-            # Increment availability, capped at total_quantity.
+            # Recompute availability from active issues so over-issued books
+            # (active > total) never inflate available_quantity.
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM book_issues "
+                "WHERE book_id = ? AND status = 'ISSUED'",
+                (issue["book_id"],),
+            ).fetchone()[0]
             conn.execute(
-                "UPDATE books SET available_quantity = available_quantity + 1, "
-                "updated_at = ? WHERE id = ? AND available_quantity < total_quantity",
-                (now, issue["book_id"]),
+                "UPDATE books SET available_quantity = MAX(0, total_quantity - ?), "
+                "updated_at = ? WHERE id = ?",
+                (remaining, now, issue["book_id"]),
             )
     except database.DatabaseError as exc:
         raise ServiceError(_friendly_issue_error(exc)) from exc
@@ -181,7 +201,7 @@ def get_overdue_books(search: str = ""):
         "JOIN books b ON bi.book_id = b.id "
         "JOIN students s ON bi.student_id = s.id "
         "WHERE bi.status = 'ISSUED' AND bi.due_date IS NOT NULL "
-        "AND bi.due_date < ? "
+        "AND TRIM(bi.due_date) != '' AND bi.due_date < ? "
         "AND (s.student_code LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\' "
         "OR b.title LIKE ? ESCAPE '\\') "
         "ORDER BY bi.due_date ASC"

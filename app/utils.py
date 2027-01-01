@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 from datetime import datetime
 
 from app import config, database
@@ -10,6 +11,8 @@ logger = logging.getLogger(__name__)
 
 DATE_FORMAT = "%Y-%m-%d"
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
 
 
 # ---------------------------------------------------------------------------
@@ -26,11 +29,18 @@ def today_str() -> str:
 
 
 def parse_date(value: str):
-    """Parse a 'YYYY-MM-DD' string into a date, or None if invalid/empty."""
-    if not value:
+    """Parse a strict 'YYYY-MM-DD' (or 'YYYY-MM-DD HH:MM:SS') string into a date."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if _DATETIME_RE.match(text):
+        text = text[:10]
+    elif not _DATE_RE.match(text):
         return None
     try:
-        return datetime.strptime(str(value).strip()[:10], DATE_FORMAT).date()
+        return datetime.strptime(text, DATE_FORMAT).date()
     except (ValueError, TypeError):
         return None
 
@@ -72,6 +82,25 @@ def get_setting(key: str, default: str = None) -> str:
     return config.DEFAULT_SETTINGS.get(key, "")
 
 
+def get_int_setting(
+    key: str,
+    default: int,
+    min_val: int = None,
+    max_val: int = None,
+) -> int:
+    """Read an integer setting safely, falling back to ``default`` if invalid."""
+    try:
+        raw = get_setting(key, str(default))
+        value = int(str(raw).strip())
+    except (ValueError, TypeError, database.DatabaseError):
+        value = default
+    if min_val is not None:
+        value = max(min_val, value)
+    if max_val is not None:
+        value = min(max_val, value)
+    return value
+
+
 def set_setting(key: str, value) -> None:
     """Insert or update a single setting."""
     database.execute(
@@ -107,27 +136,30 @@ def log_activity(action_type: str, description: str = "") -> None:
 # ---------------------------------------------------------------------------
 def normalize_key(text: str) -> str:
     """Normalize text for duplicate comparison: trim, collapse spaces, lowercase."""
-    if not text:
+    if text is None:
         return ""
     return " ".join(str(text).strip().lower().split())
 
 
 def compute_book_key(title: str, author: str = None,
                      category: str = None) -> str:
-    """Build the normalized unique key for a book."""
+    """Build the normalized unique key for a book (escaping delimiters)."""
     parts = [
-        normalize_key(title or ""),
-        normalize_key(author or ""),
-        normalize_key(category or ""),
+        normalize_key(title).replace("\\", "\\\\").replace("|", "\\|"),
+        normalize_key(author).replace("\\", "\\\\").replace("|", "\\|"),
+        normalize_key(category).replace("\\", "\\\\").replace("|", "\\|"),
     ]
     return "|".join(parts)
 
 
 def resolve_dir(path, default: str) -> str:
     """Resolve a folder setting; relative paths live under the app data dir."""
-    target = path or default
+    cleaned = ("" if path is None else str(path)).strip()
+    target = cleaned or default
     if not os.path.isabs(target):
-        target = os.path.join(config.DATA_DIR, target)
+        if not target.startswith(("\\\\", "//")):
+            target = target.lstrip("/\\")
+        target = os.path.join(config.DATA_DIR, target) if target else os.path.join(config.DATA_DIR, default)
     return target
 
 
@@ -137,8 +169,9 @@ def like_pattern(text: str) -> str:
     Use with ``ESCAPE '\\'`` so searching for ``%`` or ``_`` matches the
     literal character instead of matching everything.
     """
+    raw = "" if text is None else str(text)
     escaped = (
-        str(text or "").strip()
+        raw.strip()
         .replace("\\", "\\\\")
         .replace("%", "\\%")
         .replace("_", "\\_")
@@ -148,7 +181,9 @@ def like_pattern(text: str) -> str:
 
 def fts_phrase(text: str) -> str:
     """Quote user input as a literal FTS5 phrase (safe with operators/punctuation)."""
-    return '"' + str(text or "").strip().replace('"', '""') + '"'
+    raw = "" if text is None else str(text)
+    cleaned = raw.replace("\x00", "").strip()
+    return '"' + cleaned.replace('"', '""') + '"'
 
 
 def row_to_dict(row):

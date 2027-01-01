@@ -67,18 +67,12 @@ The installer:
 - Adds Start Menu entries
 - Preserves existing data on reinstall (database, backups, exports, logs)
 
-## Single-File Build (Experimental)
+## Single-File Build
 
-For a standalone `.exe` that does not need a `_internal` folder, run:
+Run `build_onefile.bat` or use the spec file directly:
 
 ```
-pyinstaller --noconfirm --clean --onefile --windowed ^
-  --name "School Library Management System" ^
-  --icon "assets\icons\app_icon.ico" ^
-  --add-data "assets;assets" ^
-  --add-data "database\schema.sql;database" ^
-  --hidden-import "PySide6" --hidden-import "openpyxl" ^
-  main.py
+python -m PyInstaller --noconfirm --clean --distpath dist-onefile --workpath build-onefile school_library_management_onefile.spec
 ```
 
 The one-file build is **larger** and **slightly slower to start** (it extracts

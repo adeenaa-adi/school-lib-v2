@@ -153,10 +153,17 @@ class SettingsPage(QWidget):
 
     # -- Data --------------------------------------------------------------
     def refresh(self):
-        settings = utils.get_all_settings()
+        try:
+            settings = utils.get_all_settings()
+            backup_text = backup_service.last_backup_display()
+        except database.DatabaseError as exc:
+            theme.show_error(self, f"Unable to load settings: {exc}")
+            return
         self.school_input.setText(settings.get("school_name", ""))
         self.library_input.setText(settings.get("library_name", ""))
-        self.due_input.setValue(int(settings.get("default_due_days", 7)))
+        self.due_input.setValue(
+            utils.get_int_setting("default_due_days", 7, 1, 365)
+        )
         self.backup_path_input.setText(settings.get("backup_path", ""))
         self.export_path_input.setText(settings.get("export_path", ""))
         self.auto_backup_checkbox.setChecked(
@@ -167,7 +174,7 @@ class SettingsPage(QWidget):
         except (ValueError, TypeError):
             retention = 14
         self.retention_input.setValue(max(1, min(365, retention)))
-        self.backup_info.setText(backup_service.last_backup_display())
+        self.backup_info.setText(backup_text)
 
     def _save_settings(self):
         auto_backup_val = "1" if self.auto_backup_checkbox.isChecked() else "0"
@@ -210,7 +217,7 @@ class SettingsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self, backup_service.backup_database, on_ok, on_err)
+        run_worker(self.main_window or self, backup_service.backup_database, on_ok, on_err)
 
     def _export_full_backup(self):
         def on_ok(path):
@@ -222,7 +229,7 @@ class SettingsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self, excel_service.export_full_backup, on_ok, on_err)
+        run_worker(self.main_window or self, excel_service.export_full_backup, on_ok, on_err)
 
     def _restore_backup(self):
         path, _ = QFileDialog.getOpenFileName(

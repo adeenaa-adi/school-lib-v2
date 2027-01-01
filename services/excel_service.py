@@ -13,11 +13,17 @@ from datetime import datetime
 import openpyxl
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell import WriteOnlyCell
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from openpyxl.utils.exceptions import IllegalCharacterError
 
-from app import config, database, utils
+from app import config, database, utils, validators
 from services import ServiceError, backup_service, book_service, student_service
+
+_EXCEL_ERRORS = {
+    "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A",
+}
 
 logger = logging.getLogger(__name__)
 _export_folder = None
@@ -100,7 +106,8 @@ def _header_map(worksheet) -> dict:
         if value is None:
             continue
         key = str(value).strip().lower()
-        headers[key] = idx
+        if key and key not in headers:
+            headers[key] = idx
     return headers
 
 
@@ -110,9 +117,22 @@ def _cell(row, headers, *names):
         idx = headers.get(name.lower())
         if idx is not None and idx < len(row):
             value = row[idx]
-            if value is not None and str(value).strip() != "":
-                return str(value).strip()
+            if value is None:
+                continue
+            if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+                text = str(int(value))
+            else:
+                text = str(value).strip()
+            if text and text.upper() not in _EXCEL_ERRORS:
+                return text
     return ""
+
+
+def _clean_excel_value(value):
+    """Strip XML-illegal control characters from string values."""
+    if isinstance(value, str):
+        return ILLEGAL_CHARACTERS_RE.sub("", value)
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +156,9 @@ def import_books(file_path: str) -> ImportSummary:
 
         seen_in_file = {}
         books = []
+        has_quantity = any(
+            name in headers for name in ("total quantity", "total qty", "quantity")
+        )
         has_price = "price" in headers
         has_stock = any(
             name in headers for name in ("stock no", "stock_no", "stock number")
@@ -154,6 +177,7 @@ def import_books(file_path: str) -> ImportSummary:
             if not title:
                 summary.add_skip(row_number, "Missing book title.")
                 continue
+            row_has_quantity = has_quantity and bool(total_qty)
             try:
                 if total_qty:
                     raw_num = float(total_qty)
@@ -171,6 +195,9 @@ def import_books(file_path: str) -> ImportSummary:
             if total < 0:
                 summary.add_error(row_number, "Total quantity cannot be negative.")
                 continue
+            if total > validators.MAX_QUANTITY:
+                summary.add_error(row_number, "Total quantity is too large.")
+                continue
 
             author = _cell(row, headers, "Author")
             category = _cell(row, headers, "Category")
@@ -187,9 +214,11 @@ def import_books(file_path: str) -> ImportSummary:
                 "author": author,
                 "category": category,
                 "total_quantity": total,
+                "has_quantity": row_has_quantity,
                 "price": _cell(row, headers, "Price"),
-                "stock_no": _cell(row, headers, "Stock no", "Stock No",
-                                  "Stock Number"),
+                "stock_no": _cell(
+                    row, headers, "Stock no", "Stock No", "stock_no", "Stock Number"
+                ),
                 "has_price": has_price,
                 "has_stock": has_stock,
             })
@@ -312,25 +341,24 @@ def export_rows(columns, rows, filename: str, sheet_title: str = "Report",
     library = utils.get_setting("library_name", "")
     heading = report_title or sheet_title
 
-    title_cell = WriteOnlyCell(worksheet, value=f"{heading}")
+    title_cell = WriteOnlyCell(worksheet, value=_clean_excel_value(f"{heading}"))
     title_cell.font = _TITLE_FONT
     meta = []
     if school:
-        meta.append(school)
+        meta.append(_clean_excel_value(school))
     if library:
-        meta.append(library)
+        meta.append(_clean_excel_value(library))
     pre_rows = [
         [title_cell],
         [" — ".join(meta)] if meta else [],
         [f"Exported on: {utils.now_timestamp()}"],
         [],
     ]
-    _write_table_stream(worksheet, columns, rows, pre_rows=pre_rows)
-
-    path = _export_path(filename)
     try:
+        _write_table_stream(worksheet, columns, rows, pre_rows=pre_rows)
+        path = _export_path(filename)
         workbook.save(path)
-    except OSError as exc:
+    except (OSError, IllegalCharacterError, ValueError) as exc:
         raise ServiceError(
             "Could not save the Excel file. Check folder permissions."
         ) from exc
@@ -439,12 +467,12 @@ def export_full_backup(directory: str = None) -> str:
         or utils.get_setting("backup_path", ""),
         config.BACKUPS_DIR,
     )
-    os.makedirs(target_dir, exist_ok=True)
-    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    path = os.path.join(target_dir, f"library_full_backup_{stamp}.xlsx")
     try:
+        os.makedirs(target_dir, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        path = os.path.join(target_dir, f"library_full_backup_{stamp}.xlsx")
         workbook.save(path)
-    except OSError as exc:
+    except (OSError, IllegalCharacterError, ValueError) as exc:
         raise ServiceError(
             "Could not save the Excel backup. Check folder permissions."
         ) from exc
@@ -508,7 +536,16 @@ def _write_table_stream(worksheet, columns, rows, pre_rows=None):
     worksheet.append(header_cells)
 
     for row in rows:
-        worksheet.append(list(row.values())[:col_count])
+        out = []
+        for value in list(row.values())[:col_count]:
+            clean = _clean_excel_value(value)
+            if isinstance(clean, str) and clean.startswith("="):
+                cell = WriteOnlyCell(worksheet, value=clean)
+                cell.data_type = "s"
+                out.append(cell)
+            else:
+                out.append(clean)
+        worksheet.append(out)
 
 
 def _open_workbook(file_path: str):

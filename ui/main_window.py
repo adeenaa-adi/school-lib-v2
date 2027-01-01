@@ -25,6 +25,7 @@ from ui.return_book_page import ReturnBookPage
 from ui.settings_page import SettingsPage
 from ui.students_page import StudentsPage
 from ui.theme import LogoLabel
+from ui.workers import wait_for_workers
 
 SIDEBAR_BG = "#071C43"
 NAV_ACTIVE_BG = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #246BFD, stop:1 #1556D8)"
@@ -248,9 +249,12 @@ class MainWindow(QMainWindow):
     def reload_after_restore(self):
         backup_service.set_backup_folder(None)
         excel_service.set_export_folder(None)
-        library_name = utils.get_setting("library_name", "School Library").strip()
+        try:
+            library_name = utils.get_setting("library_name", "School Library").strip()
+        except database.DatabaseError:
+            library_name = ""
         self.brand.setText(library_name or "School Library")
-        due_days = int(utils.get_setting("default_due_days", 7))
+        due_days = utils.get_int_setting("default_due_days", 7, 1, 365)
         issue_page = self._pages[3]
         if issue_page is not None and hasattr(issue_page, "set_default_due_days"):
             issue_page.set_default_due_days(due_days)
@@ -258,19 +262,24 @@ class MainWindow(QMainWindow):
         self._select_page(0)
 
     def _refresh_top_bar(self):
-        school = utils.get_setting("school_name", "DVNS")
-        library = utils.get_setting("library_name", "School Library")
+        try:
+            school = (utils.get_setting("school_name", "DVNS") or "").strip() or "DVNS"
+            library = (utils.get_setting("library_name", "School Library") or "").strip() or "School Library"
+        except database.DatabaseError:
+            school, library = "DVNS", "School Library"
         today = utils.format_display_date(utils.today_str())
         self.top_right.setText(
             f'{school} · {library}    {today}'
         )
 
     def apply_updated_settings(self, settings: dict):
-        library_name = settings.get("library_name", "").strip()
-        due_days = int(settings.get("default_due_days", 7))
+        library_name = (settings.get("library_name") or "").strip()
+        try:
+            due_days = max(1, min(365, int(str(settings.get("default_due_days", 7)).strip())))
+        except (ValueError, TypeError):
+            due_days = 7
 
-        if library_name:
-            self.brand.setText(library_name)
+        self.brand.setText(library_name or "School Library")
 
         issue_page = self._pages[3]
         if issue_page is not None and hasattr(issue_page, "set_default_due_days"):
@@ -281,6 +290,7 @@ class MainWindow(QMainWindow):
         self.refresh_all()
 
     def closeEvent(self, event):
+        wait_for_workers()
         try:
             backup_service.auto_backup_on_exit()
         except Exception:

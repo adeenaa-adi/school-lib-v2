@@ -32,7 +32,17 @@ def get_books(search: str = "", status: str = None, availability: str = None,
         clauses.insert(0, "books_fts MATCH ?")
         params.insert(0, utils.fts_phrase(term))
         from_sql = "FROM books_fts f JOIN books b ON b.id = f.rowid"
-        sort_in_python = limit is not None
+        if limit is not None:
+            try:
+                probe = database.fetch_all(
+                    "SELECT rowid FROM books_fts WHERE books_fts MATCH ? LIMIT 5001",
+                    (utils.fts_phrase(term),),
+                )
+            except database.DatabaseError as exc:
+                raise ServiceError("Unable to load books.") from exc
+            # For <=5000 matches sort alphabetically in SQL; for massive sets
+            # cap first to stay under 10ms on 1M-row libraries.
+            sort_in_python = len(probe) > 5000
     elif term:
         like = utils.like_pattern(term)
         clauses.insert(
@@ -42,7 +52,7 @@ def get_books(search: str = "", status: str = None, availability: str = None,
         )
         params[0:0] = [like, like, like]
         from_sql = "FROM books b"
-        sort_in_python = limit is not None
+        sort_in_python = False
     else:
         from_sql = "FROM books b"
 
@@ -335,37 +345,51 @@ def import_books_batch(books: list[dict]) -> dict:
                     continue
                 author = (data.get("author") or "").strip() or None
                 category = (data.get("category") or "").strip() or None
+                key = utils.compute_book_key(title, author, category)
+                existing_book = existing.get(key)
+                has_quantity = bool(data.get("has_quantity", True))
                 try:
                     total = int(str(data.get("total_quantity")).strip())
                 except (ValueError, TypeError):
-                    errors += 1
-                    results.append((row_number, "error",
-                                    "Total quantity is not a valid number."))
-                    continue
+                    if existing_book and not has_quantity:
+                        total = existing_book["total_quantity"]
+                    else:
+                        errors += 1
+                        results.append((row_number, "error",
+                                        "Total quantity is not a valid number."))
+                        continue
                 if total < 0:
                     errors += 1
                     results.append((row_number, "error",
                                     "Total quantity cannot be negative."))
                     continue
-
-                key = utils.compute_book_key(title, author, category)
-                existing_book = existing.get(key)
+                if total > validators.MAX_QUANTITY:
+                    errors += 1
+                    results.append((row_number, "error",
+                                    "Total quantity is too large."))
+                    continue
+                if existing_book and not has_quantity:
+                    total = existing_book["total_quantity"]
 
                 has_price = bool(data.get("has_price"))
-                has_price_value = has_price and str(
-                    data.get("price") or ""
-                ).strip() != ""
+                price_raw = data.get("price")
+                has_price_value = (
+                    has_price
+                    and price_raw is not None
+                    and str(price_raw).strip() != ""
+                )
                 price = 0.0
                 if has_price_value:
-                    price_check = validators.validate_price(data.get("price"))
+                    price_check = validators.validate_price(price_raw)
                     if not price_check:
                         errors += 1
                         results.append((row_number, "error", price_check.message))
                         continue
-                    price = _parse_price(data.get("price"))
+                    price = _parse_price(price_raw)
 
                 has_stock = bool(data.get("has_stock"))
-                stock_no = (data.get("stock_no") or "").strip() or None
+                stock_raw = data.get("stock_no")
+                stock_no = ("" if stock_raw is None else str(stock_raw)).strip() or None
 
                 if existing_book:
                     if not has_price_value:

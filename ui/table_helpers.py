@@ -40,6 +40,8 @@ class DictTableModel(QAbstractTableModel):
         self._sort_key_fn = sort_key_fn
         self._align_center = align_center
         self._rows: list = []
+        self._sort_col = None
+        self._sort_order = Qt.AscendingOrder
 
     def set_headers(self, headers):
         self.beginResetModel()
@@ -49,6 +51,11 @@ class DictTableModel(QAbstractTableModel):
     def set_rows(self, rows):
         self.beginResetModel()
         self._rows = list(rows)
+        if self._sort_col is not None and self._sort_key_fn is not None:
+            self._rows.sort(
+                key=lambda r: self._sort_key_fn(r, self._sort_col),
+                reverse=(self._sort_order == Qt.DescendingOrder),
+            )
         self.endResetModel()
 
     def row_data(self, row: int):
@@ -99,7 +106,11 @@ class DictTableModel(QAbstractTableModel):
         return None
 
     def sort(self, column: int, order=Qt.AscendingOrder):
-        if self._sort_key_fn is None or not self._rows:
+        if self._sort_key_fn is None:
+            return
+        self._sort_col = column
+        self._sort_order = order
+        if not self._rows:
             return
         reverse = order == Qt.DescendingOrder
         self.layoutAboutToBeChanged.emit()
@@ -116,6 +127,10 @@ class BadgeDelegate(QStyledItemDelegate):
     def paint(self, painter: QPainter, option, index: QModelIndex):
         if option.state & QStyle.State_Selected:
             painter.fillRect(option.rect, option.palette.highlight())
+        else:
+            bg_brush = index.data(Qt.BackgroundRole)
+            if bg_brush is not None:
+                painter.fillRect(option.rect, bg_brush)
         text = str(index.data(Qt.DisplayRole) or "")
         if not text:
             return
@@ -154,6 +169,7 @@ class ActionButtonsDelegate(QStyledItemDelegate):
         self._buttons = list(buttons)
         self._spacing = spacing
         self._height = height
+        self._pressed = None
 
     def _button_rects(self, cell_rect: QRect):
         total_w = sum(b[3] for b in self._buttons) + self._spacing * max(len(self._buttons) - 1, 0)
@@ -168,6 +184,10 @@ class ActionButtonsDelegate(QStyledItemDelegate):
     def paint(self, painter: QPainter, option, index: QModelIndex):
         if option.state & QStyle.State_Selected:
             painter.fillRect(option.rect, option.palette.highlight())
+        else:
+            bg_brush = index.data(Qt.BackgroundRole)
+            if bg_brush is not None:
+                painter.fillRect(option.rect, bg_brush)
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, True)
         font = QFont(option.font)
@@ -187,10 +207,23 @@ class ActionButtonsDelegate(QStyledItemDelegate):
         painter.restore()
 
     def editorEvent(self, event, model, option, index: QModelIndex) -> bool:
-        if event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+        etype = event.type()
+        if etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
             pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            self._pressed = None
             for key, _label, _kind, rect in self._button_rects(option.rect):
                 if rect.contains(pos):
+                    self._pressed = (key, index.row())
+                    return True
+            return False
+        if etype == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            pressed = self._pressed
+            self._pressed = None
+            if pressed is None:
+                return False
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            for key, _label, _kind, rect in self._button_rects(option.rect):
+                if rect.contains(pos) and pressed == (key, index.row()):
                     self.clicked.emit(key, index.row())
                     return True
         return False

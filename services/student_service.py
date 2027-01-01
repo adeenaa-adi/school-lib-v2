@@ -26,15 +26,13 @@ def get_students(search: str = "", status: str = None, class_name: str = None,
         params.append(class_name)
 
     if division:
-        clauses.append("s.division = ?")
-        params.append(division)
+        clauses.append("UPPER(TRIM(s.division)) = ?")
+        params.append(str(division).strip().upper())
 
-    sort_in_python = False
     if len(term) >= 3:
         clauses.insert(0, "students_fts MATCH ?")
         params.insert(0, utils.fts_phrase(term))
         from_sql = "FROM students_fts f JOIN students s ON s.id = f.rowid"
-        sort_in_python = limit is not None
     elif term:
         like = utils.like_pattern(term)
         clauses.insert(
@@ -44,26 +42,21 @@ def get_students(search: str = "", status: str = None, class_name: str = None,
         )
         params[0:0] = [like, like, like, like]
         from_sql = "FROM students s"
-        sort_in_python = limit is not None
     else:
         from_sql = "FROM students s"
 
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    order_sql = "" if sort_in_python else " ORDER BY s.name ASC"
     limit_sql = ""
     if limit is not None:
         limit_sql = " LIMIT ?"
         params.append(int(limit))
 
-    query = f"SELECT s.* {from_sql} {where}{order_sql}{limit_sql}"
+    query = f"SELECT s.* {from_sql} {where} ORDER BY s.name ASC{limit_sql}"
     try:
         rows = database.fetch_all(query, tuple(params))
     except database.DatabaseError as exc:
         raise ServiceError("Unable to load student records.") from exc
-    result = [_upper_division(dict(r)) for r in rows]
-    if sort_in_python:
-        result.sort(key=lambda r: (r.get("name") or ""))
-    return result
+    return [_upper_division(dict(r)) for r in rows]
 
 
 def get_student(student_id: int):
@@ -243,7 +236,7 @@ def import_students_batch(students: list[dict]) -> dict:
             chunk = candidate_codes[i:i + 500]
             placeholders = ",".join("?" * len(chunk))
             for r in database.fetch_all(
-                f"SELECT * FROM students WHERE student_code IN ({placeholders})",
+                f"SELECT * FROM students WHERE UPPER(student_code) IN ({placeholders})",
                 tuple(chunk),
             ):
                 d = dict(r)
@@ -383,13 +376,13 @@ def _class_sort_key(class_name: str):
 def get_class_summary() -> list[dict]:
     """Return active student counts and pending-return counts per class."""
     query = (
-        "SELECT s.class_name, "
+        "SELECT TRIM(s.class_name) AS class_name, "
         "COUNT(DISTINCT s.id) AS active_count, "
         "COUNT(DISTINCT CASE WHEN bi.status = 'ISSUED' THEN s.id END) AS pending_students "
         "FROM students s "
         "LEFT JOIN book_issues bi ON bi.student_id = s.id AND bi.status = 'ISSUED' "
         "WHERE s.status = 'ACTIVE' AND s.class_name IS NOT NULL AND TRIM(s.class_name) != '' "
-        "GROUP BY s.class_name"
+        "GROUP BY TRIM(s.class_name)"
     )
     try:
         rows = database.fetch_all(query)
@@ -418,12 +411,16 @@ def promote_classes(mappings: list[dict], allow_pending_graduation: bool = False
     (e.g. Class 1 -> 2 and Class 2 -> 3) never double-promote a student.
     """
     actionable = []
+    seen_from = set()
     for item in mappings or []:
         from_class = (item.get("from_class") or "").strip()
         action = (item.get("action") or "skip").strip().lower()
         to_class = (item.get("to_class") or "").strip()
         if not from_class or action == "skip":
             continue
+        if from_class in seen_from:
+            raise ServiceError(f"Duplicate mapping for class '{from_class}'.")
+        seen_from.add(from_class)
         if action == "promote":
             if not to_class:
                 raise ServiceError(f"Please enter a target class for '{from_class}'.")
@@ -451,7 +448,7 @@ def promote_classes(mappings: list[dict], allow_pending_graduation: bool = False
             snapshots = []
             for m in actionable:
                 rows = conn.execute(
-                    "SELECT id FROM students WHERE status = 'ACTIVE' AND class_name = ?",
+                    "SELECT id FROM students WHERE status = 'ACTIVE' AND TRIM(class_name) = ?",
                     (m["from_class"],),
                 ).fetchall()
                 ids = [r[0] for r in rows]

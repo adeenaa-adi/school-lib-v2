@@ -32,7 +32,8 @@ def dashboard_summary() -> dict:
             issued_books = int(stats["issued_books"])
         overdue_books = int(database.fetch_value(
             "SELECT COUNT(*) FROM book_issues "
-            "WHERE status = 'ISSUED' AND due_date IS NOT NULL AND due_date < ?",
+            "WHERE status = 'ISSUED' AND due_date IS NOT NULL "
+            "AND TRIM(due_date) != '' AND due_date < ?",
             (utils.today_str(),),
             default=0,
         ))
@@ -147,9 +148,10 @@ def report_students(search: str = ""):
         rows = database.fetch_all(
             "SELECT student_code, name, class_name, division, status "
             "FROM students WHERE (student_code LIKE ? ESCAPE '\\' "
-            "OR name LIKE ? ESCAPE '\\' OR class_name LIKE ? ESCAPE '\\') "
+            "OR name LIKE ? ESCAPE '\\' OR class_name LIKE ? ESCAPE '\\' "
+            "OR division LIKE ? ESCAPE '\\') "
             "ORDER BY name ASC",
-            (like, like, like),
+            (like, like, like, like),
         )
         rows = [dict(r) for r in rows]
         for row in rows:
@@ -252,12 +254,14 @@ def _issue_report(status, search="", date_from=None, date_to=None):
             "OR b.title LIKE ? ESCAPE '\\')",
         ]
         params = [status, like, like, like]
+        date_from = (date_from or "").strip() or None
+        date_to = (date_to or "").strip() or None
         if date_from:
             clauses.append(f"bi.{date_col} >= ?")
             params.append(date_from)
         if date_to:
             clauses.append(f"bi.{date_col} <= ?")
-            params.append(date_to)
+            params.append(f"{date_to} 23:59:59")
         where = " AND ".join(clauses)
         rows = database.fetch_all(
             f"SELECT bi.id AS issue_id, s.student_code, s.name AS student_name, "
@@ -281,12 +285,14 @@ def _date_report(date_field, date_from, date_to, only_returned=False):
         params = []
         if only_returned:
             clauses.append("bi.status = 'RETURNED'")
+        date_from = (date_from or "").strip() or None
+        date_to = (date_to or "").strip() or None
         if date_from:
             clauses.append(f"bi.{date_field} >= ?")
             params.append(date_from)
         if date_to:
             clauses.append(f"bi.{date_field} <= ?")
-            params.append(date_to)
+            params.append(f"{date_to} 23:59:59")
         where = " AND ".join(clauses)
         rows = database.fetch_all(
             f"SELECT bi.id AS issue_id, s.student_code, s.name AS student_name, "

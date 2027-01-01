@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import stat
 from datetime import datetime
 
 from app import config, database, utils
@@ -41,7 +42,12 @@ def backup_database(directory: str = None) -> str:
         directory or _backup_folder or utils.get_setting("backup_path", ""),
         config.BACKUPS_DIR,
     )
-    os.makedirs(target_dir, exist_ok=True)
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+    except OSError as exc:
+        raise ServiceError(
+            "Backup failed. Please check folder permission."
+        ) from exc
     filename = f"library_backup_{_timestamp_for_filename()}.db"
     dest = os.path.join(target_dir, filename)
 
@@ -52,6 +58,14 @@ def backup_database(directory: str = None) -> str:
         with backup_conn:
             source.backup(backup_conn)
     except sqlite3.Error as exc:
+        if backup_conn is not None:
+            backup_conn.close()
+            backup_conn = None
+        if os.path.exists(dest):
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
         raise ServiceError(
             "Backup failed. Please check folder permission."
         ) from exc
@@ -78,12 +92,18 @@ def create_safety_backup(subfolder: str) -> str | None:
     try:
         return backup_database(safety_dir)
     except ServiceError:
-        os.makedirs(safety_dir, exist_ok=True)
-        safety_path = os.path.join(
-            safety_dir, f"safety_{_timestamp_for_filename()}.db"
-        )
-        shutil.copy2(config.DATABASE_PATH, safety_path)
-        return safety_path
+        try:
+            database.close_connections()
+            os.makedirs(safety_dir, exist_ok=True)
+            safety_path = os.path.join(
+                safety_dir, f"safety_{_timestamp_for_filename()}.db"
+            )
+            shutil.copy2(config.DATABASE_PATH, safety_path)
+            return safety_path
+        except OSError as exc:
+            raise ServiceError(
+                "Could not create a safety backup. Please check folder permissions."
+            ) from exc
 
 
 def prune_backups(directory: str, keep: int, prefix: str = "auto_backup_") -> list[str]:
@@ -122,9 +142,17 @@ def auto_backup_on_exit() -> str | None:
         config.BACKUPS_DIR,
     )
     auto_dir = os.path.join(base_dir, "auto_on_exit")
-    os.makedirs(auto_dir, exist_ok=True)
+    try:
+        os.makedirs(auto_dir, exist_ok=True)
+    except OSError as exc:
+        raise ServiceError("Auto-backup could not create backup folder.") from exc
     dest = os.path.join(auto_dir, f"auto_backup_{utils.today_str()}.db")
     tmp_dest = dest + ".tmp"
+    if os.path.exists(tmp_dest):
+        try:
+            os.remove(tmp_dest)
+        except OSError:
+            pass
 
     source = backup_conn = None
     try:
@@ -133,6 +161,14 @@ def auto_backup_on_exit() -> str | None:
         with backup_conn:
             source.backup(backup_conn)
     except sqlite3.Error as exc:
+        if backup_conn is not None:
+            backup_conn.close()
+            backup_conn = None
+        if os.path.exists(tmp_dest):
+            try:
+                os.remove(tmp_dest)
+            except OSError:
+                pass
         raise ServiceError("Auto-backup failed.") from exc
     finally:
         if backup_conn is not None:
@@ -214,6 +250,9 @@ def restore_database(backup_path: str) -> str:
     temp_path = config.DATABASE_PATH + ".restore-tmp"
     try:
         shutil.copy2(backup_path, temp_path)
+        os.chmod(temp_path, stat.S_IWRITE | stat.S_IREAD)
+        if os.path.exists(config.DATABASE_PATH):
+            os.chmod(config.DATABASE_PATH, stat.S_IWRITE | stat.S_IREAD)
         os.replace(temp_path, config.DATABASE_PATH)
     except OSError as exc:
         if os.path.exists(temp_path):
@@ -225,7 +264,7 @@ def restore_database(backup_path: str) -> str:
             "Restore failed while replacing the database file."
         ) from exc
 
-    _remove_wal_sidecars()
+    _remove_wal_sidecars(strict=True)
 
     # 4) Make sure the restored database has the required schema/objects.
     try:
@@ -237,8 +276,11 @@ def restore_database(backup_path: str) -> str:
             rollback_tmp = config.DATABASE_PATH + ".rollback-tmp"
             try:
                 shutil.copy2(safety_path, rollback_tmp)
+                os.chmod(rollback_tmp, stat.S_IWRITE | stat.S_IREAD)
+                if os.path.exists(config.DATABASE_PATH):
+                    os.chmod(config.DATABASE_PATH, stat.S_IWRITE | stat.S_IREAD)
                 os.replace(rollback_tmp, config.DATABASE_PATH)
-                _remove_wal_sidecars()
+                _remove_wal_sidecars(strict=False)
                 database.initialize_database()
             except (OSError, database.DatabaseError):
                 if os.path.exists(rollback_tmp):
@@ -271,15 +313,18 @@ def last_backup_display() -> str:
         return value
 
 
-def _remove_wal_sidecars() -> None:
+def _remove_wal_sidecars(strict: bool = False) -> None:
     """Remove stale SQLite WAL/SHM sidecar files after replacing the DB."""
     for suffix in ("-wal", "-shm"):
         sidecar = config.DATABASE_PATH + suffix
         if os.path.exists(sidecar):
             try:
                 os.remove(sidecar)
-            except OSError:
-                pass
+            except OSError as exc:
+                if strict:
+                    raise ServiceError(
+                        "Restore failed: could not remove stale database journal files."
+                    ) from exc
 
 
 def _looks_like_sqlite(path: str) -> bool:

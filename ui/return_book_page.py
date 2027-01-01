@@ -229,12 +229,11 @@ class ReturnBookPage(QWidget):
                 self._return_record(rec)
 
     def _return_record(self, rec):
-        self.selected_issue = rec
-        self._return()
+        self._return(target_issue=rec)
 
     def _on_selected(self, *_args):
-        idx = self.table.currentIndex()
-        row = idx.row() if idx.isValid() else -1
+        sel = self.table.selectionModel().selectedRows()
+        row = sel[0].row() if sel else -1
         if row < 0 or row >= len(self._rows):
             self.selected_issue = None
             self.return_button.setEnabled(False)
@@ -256,14 +255,15 @@ class ReturnBookPage(QWidget):
         self.detail_issue_date.setText("Issue Date: —")
         self.detail_due_date.setText("Due Date: —")
 
-    def _return(self):
-        if self.selected_issue is None:
+    def _return(self, target_issue=None):
+        issue = target_issue if target_issue is not None else self.selected_issue
+        if issue is None:
             return
         return_date = self.return_date.date().toString("yyyy-MM-dd")
         remarks = self.remarks_input.text().strip() or None
         try:
             issue_service.return_book(
-                self.selected_issue["issue_id"], return_date, remarks
+                issue["issue_id"], return_date, remarks
             )
             theme.show_success(self, "Book returned successfully.")
             self.remarks_input.clear()

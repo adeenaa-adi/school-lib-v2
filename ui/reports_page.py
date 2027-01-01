@@ -280,11 +280,15 @@ class ReportsPage(QWidget):
         # with a model/view if browsing all rows at once is needed.
         self._student_rows = students[:config.MAX_TABLE_ROWS]
         self.student_model.set_rows(self._student_rows)
+        self._clear_main_table()
+        self.export_btn.setEnabled(False)
 
     def _on_student_selected(self, *_args):
-        idx = self.student_table.currentIndex()
-        row = idx.row() if idx.isValid() else -1
+        sel = self.student_table.selectionModel().selectedRows()
+        row = sel[0].row() if sel else -1
         if row < 0 or row >= len(self._student_rows):
+            self._clear_main_table()
+            self.export_btn.setEnabled(False)
             return
         student = self._student_rows[row]
         try:

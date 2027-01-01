@@ -189,7 +189,7 @@ def global_stylesheet() -> str:
     QHeaderView::section:last {{
         border-right: none;
     }}
-    QTableWidget::item, QTableView::item {{
+    QTableWidget::item {{
         padding: 10px 12px;
         min-height: 28px;
         border: none;

@@ -21,6 +21,7 @@ SCHEMA_VERSION = 7
 _local = threading.local()
 _conn_lock = threading.Lock()
 _all_conns: set = set()
+_conn_generation: int = 0
 
 
 class DatabaseError(Exception):
@@ -47,7 +48,10 @@ def _thread_conn() -> sqlite3.Connection:
     """Return a persistent SQLite connection for the current thread."""
     conn = getattr(_local, "conn", None)
     db_path = getattr(_local, "db_path", None)
-    if conn is not None and db_path == config.DATABASE_PATH:
+    gen = getattr(_local, "gen", -1)
+    with _conn_lock:
+        current_gen = _conn_generation
+    if conn is not None and db_path == config.DATABASE_PATH and gen == current_gen:
         return conn
     if conn is not None:
         with _conn_lock:
@@ -56,24 +60,40 @@ def _thread_conn() -> sqlite3.Connection:
             conn.close()
         except sqlite3.Error:
             pass
+    conn = None
     try:
-        conn = _configure_connection(
-            sqlite3.connect(config.DATABASE_PATH, timeout=10)
+        # check_same_thread=False allows close_connections() from another
+        # thread (e.g. restore running on a worker thread on Windows).
+        conn = sqlite3.connect(
+            config.DATABASE_PATH, timeout=10, check_same_thread=False
         )
+        _configure_connection(conn)
     except sqlite3.Error as exc:  # pragma: no cover - defensive
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
         raise DatabaseError(f"Could not open database: {exc}") from exc
     with _conn_lock:
         _all_conns.add(conn)
+        current_gen = _conn_generation
     _local.conn = conn
     _local.db_path = config.DATABASE_PATH
+    _local.gen = current_gen
     return conn
 
 
 def close_connections() -> None:
     """Close all cached thread-local connections (e.g. before restore/delete)."""
+    global _conn_generation
     with _conn_lock:
-        conns = list(_all_conns)
+        _conn_generation += 1
+        conns = set(_all_conns)
         _all_conns.clear()
+    local_conn = getattr(_local, "conn", None)
+    if local_conn is not None:
+        conns.add(local_conn)
     for conn in conns:
         try:
             conn.close()
@@ -81,6 +101,7 @@ def close_connections() -> None:
             pass
     _local.conn = None
     _local.db_path = None
+    _local.gen = -1
 
 
 def check_integrity() -> None:
@@ -119,11 +140,17 @@ def get_connection() -> sqlite3.Connection:
     - ``row_factory`` returns dict-like rows (access columns by name).
     - Foreign keys are enforced (must be enabled per-connection in SQLite).
     """
+    conn = None
     try:
         conn = sqlite3.connect(config.DATABASE_PATH, timeout=10)
+        return _configure_connection(conn)
     except sqlite3.Error as exc:  # pragma: no cover - defensive
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
         raise DatabaseError(f"Could not open database: {exc}") from exc
-    return _configure_connection(conn)
 
 
 def initialize_database() -> None:
@@ -215,7 +242,7 @@ def _migrate_v1_to_v2(conn):
     _ensure_migration_audit(conn)
 
     rows = conn.execute(
-        "SELECT id, title, author, category FROM books WHERE book_key IS NULL"
+        "SELECT id, title, author, category, status FROM books WHERE book_key IS NULL"
     ).fetchall()
     groups = {}
     for row in rows:
@@ -230,7 +257,11 @@ def _migrate_v1_to_v2(conn):
             conn.execute("UPDATE books SET book_key = ? WHERE id = ?",
                          (key, group[0]["id"]))
         else:
-            canonical = min(group, key=lambda r: r["id"])
+            # Prefer an ACTIVE book over an INACTIVE one when picking canonical.
+            canonical = min(
+                group,
+                key=lambda r: (0 if r.get("status") == "ACTIVE" else 1, r["id"]),
+            )
             conn.execute("UPDATE books SET book_key = ? WHERE id = ?",
                          (key, canonical["id"]))
             duplicates = [r for r in group if r["id"] != canonical["id"]]
@@ -632,16 +663,27 @@ _MIGRATIONS: dict = {
 
 def _run_migrations(conn):
     current = conn.execute("PRAGMA user_version").fetchone()[0]
-    while current < SCHEMA_VERSION:
-        next_ver = current + 1
-        migrator = _MIGRATIONS.get(next_ver)
-        if migrator is None:
-            break
-        logger.info("Schema migration v%s → v%s", current, next_ver)
-        migrator(conn)
-        conn.execute(f"PRAGMA user_version = {next_ver}")
-        conn.commit()
-        current = next_ver
+    orig_iso = conn.isolation_level
+    conn.isolation_level = None
+    try:
+        while current < SCHEMA_VERSION:
+            next_ver = current + 1
+            migrator = _MIGRATIONS.get(next_ver)
+            if migrator is None:
+                break
+            logger.info("Schema migration v%s → v%s", current, next_ver)
+            conn.execute("BEGIN")
+            try:
+                migrator(conn)
+                conn.execute(f"PRAGMA user_version = {next_ver}")
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            current = next_ver
+    finally:
+        conn.isolation_level = orig_iso
 
 
 def _load_schema_sql() -> str:
@@ -690,7 +732,10 @@ def execute(query: str, params: tuple = ()) -> int:
         conn.commit()
         return cursor.lastrowid
     except sqlite3.Error as exc:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
         raise DatabaseError(str(exc)) from exc
 
 
@@ -698,18 +743,28 @@ def execute(query: str, params: tuple = ()) -> int:
 def transaction():
     """Context manager for multi-step transactions (issue/return).
 
-    Yields a connection. Commits on success, rolls back on any exception, and
-    always closes the connection. Use for operations that must be atomic.
+    Uses ``BEGIN IMMEDIATE`` so initial SELECT checks execute inside the write
+    transaction and never hit WAL lock-upgrade deadlocks.
     """
     conn = get_connection()
+    conn.isolation_level = None
     try:
+        conn.execute("BEGIN IMMEDIATE")
         yield conn
-        conn.commit()
+        conn.execute("COMMIT")
     except sqlite3.Error as exc:
-        conn.rollback()
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
         raise DatabaseError(str(exc)) from exc
     except Exception:
-        conn.rollback()
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
         raise
     finally:
         conn.close()

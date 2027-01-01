@@ -104,7 +104,10 @@ class BookFormDialog(QDialog):
         self.price_input.setValue(float(book.get("price") or 0.0))
         self.stock_no_input.setText(book.get("stock_no") or "")
         self.status_input.setCurrentText(book.get("status") or "ACTIVE")
-        issued = book_service.get_issued_count(book["id"])
+        try:
+            issued = book_service.get_issued_count(book["id"])
+        except ServiceError:
+            issued = 0
         if issued:
             self.hint.setText(
                 f"{issued} copy(ies) currently issued. Total cannot go below {issued}."
@@ -226,6 +229,7 @@ class BooksPage(QWidget):
         self.table.setItemDelegateForColumn(8, self.actions_delegate)
         header = self.table.horizontalHeader()
         header.setDefaultAlignment(Qt.AlignCenter)
+        header.setSortIndicator(-1, Qt.AscendingOrder)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         for col, width in ((0, 60), (2, 160), (3, 140), (4, 80),
                            (5, 100), (6, 120), (7, 110), (8, 200)):
@@ -358,7 +362,7 @@ class BooksPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self, excel_service.import_books, on_ok, on_err, path)
+        run_worker(self.main_window or self, excel_service.import_books, on_ok, on_err, path)
 
     def _export_excel(self):
         search, status, availability = self._current_filters()

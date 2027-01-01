@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 from app import config, database
 from ui.main_window import MainWindow
 from ui.theme import global_stylesheet, show_error
-from ui.workers import Worker
+from ui.workers import Worker, _active_workers, _is_valid
 
 
 def _setup_logging() -> str:
@@ -88,6 +88,7 @@ if __name__ == "__main__":
             logging.warning("Could not set AppUserModelID", exc_info=True)
 
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     app.setApplicationName(config.APP_NAME)
     if hasattr(app.styleHints(), "setColorScheme"):
         app.styleHints().setColorScheme(Qt.ColorScheme.Light)
@@ -122,6 +123,7 @@ if __name__ == "__main__":
         if not app_icon.isNull():
             window.setWindowIcon(app_icon)
     except Exception as exc:
+        splash.close()
         logging.critical("MainWindow creation failed", exc_info=True)
         show_error(
             None,
@@ -137,9 +139,21 @@ if __name__ == "__main__":
 
     # Run a fast integrity check in the background so startup stays instant.
     integrity_worker = Worker(database.quick_check)
-    integrity_worker.signals.error.connect(
-        lambda msg: show_error(window, f"Database check warning:\n\n{msg}", "Database Warning")
+    _active_workers.add(integrity_worker)
+    integrity_worker.signals.finished.connect(
+        lambda _res: _active_workers.discard(integrity_worker)
     )
+
+    def _on_integrity_error(msg):
+        _active_workers.discard(integrity_worker)
+        if _is_valid(window):
+            show_error(
+                window,
+                f"Database check warning:\n\n{msg}",
+                "Database Warning",
+            )
+
+    integrity_worker.signals.error.connect(_on_integrity_error)
     QThreadPool.globalInstance().start(integrity_worker)
 
     logging.info("Application started successfully")

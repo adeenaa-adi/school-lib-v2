@@ -39,8 +39,13 @@ def require_text(value: str, field_label: str) -> ValidationResult:
     return ok()
 
 
+MAX_QUANTITY = 1_000_000_000
+
+
 def validate_quantity(value, field_label: str = "Quantity") -> ValidationResult:
-    """Quantity must be a whole number that is zero or positive."""
+    """Quantity must be a whole number between 0 and MAX_QUANTITY."""
+    if isinstance(value, bool):
+        return fail(f"{field_label} must be a valid number.")
     if value is None or str(value).strip() == "":
         return fail(f"{field_label} is required.")
     try:
@@ -49,6 +54,8 @@ def validate_quantity(value, field_label: str = "Quantity") -> ValidationResult:
         return fail(f"{field_label} must be a valid number.")
     if number < 0:
         return fail(f"{field_label} cannot be negative.")
+    if number > MAX_QUANTITY:
+        return fail(f"{field_label} is too large.")
     return ok()
 
 
@@ -113,7 +120,7 @@ def validate_issue_dates(issue_date, due_date) -> ValidationResult:
     issue = utils.parse_date(issue_date)
     if issue is None:
         return fail("Please select a valid issue date.")
-    if due_date and str(due_date).strip():
+    if due_date is not None and str(due_date).strip() != "":
         due = utils.parse_date(due_date)
         if due is None:
             return fail("Please select a valid due date.")

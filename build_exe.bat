@@ -12,7 +12,19 @@ echo =============================================
 echo.
 
 REM ------------------------------------------------------------------
-REM  0. Kill any running instance of the app
+REM  0a. Activate virtual environment if present
+REM ------------------------------------------------------------------
+if exist ".venv\Scripts\activate.bat" (
+    echo Activating virtual environment...
+    call ".venv\Scripts\activate.bat"
+    if errorlevel 1 (
+        echo [WARNING] Virtual environment activation failed.
+        echo.
+    )
+)
+
+REM ------------------------------------------------------------------
+REM  0b. Kill any running instance of the app
 REM ------------------------------------------------------------------
 taskkill /f /im "School Library Management System.exe" 2>nul
 echo.
@@ -29,11 +41,13 @@ if exist "dist" (
     rmdir /s /q "dist"
 )
 
-REM Remove Python cache files
-for /d /r %%d in (__pycache__) do @if exist "%%d" (
-    rmdir /s /q "%%d" 2>nul
+REM Remove Python cache files from source directories only (not .venv)
+for %%p in (app services ui tests) do (
+    if exist "%%p" (
+        for /d /r "%%p" %%d in (__pycache__) do @if exist "%%d" rmdir /s /q "%%d" 2>nul
+        del /s /q "%%p\*.pyc" 2>nul
+    )
 )
-del /s /q *.pyc 2>nul
 echo Cleaned __pycache__ and .pyc files.
 echo.
 
