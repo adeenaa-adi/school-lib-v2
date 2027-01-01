@@ -63,3 +63,26 @@ def test_drawer_confirmation_card_executes_and_handles_error_retry(
     assert not card.confirm_btn.isEnabled()
     assert fake_window.refresh_calls >= 1
     assert student_service.get_students("STU099")
+
+
+def test_main_window_assistant_toggle_and_navigation(
+    qt_app, fresh_db, sample_book, sample_student
+):
+    from ui.main_window import MainWindow
+
+    win = MainWindow()
+    win.show()
+    assert not win.assistant_drawer.isVisible()
+    assert not win.assistant_btn.isChecked()
+
+    win.toggle_assistant()
+    assert win.assistant_drawer.isVisible()
+    assert win.assistant_btn.isChecked()
+
+    win.navigate_to_page(1)
+    assert win.stack.currentIndex() == 1
+
+    win.toggle_assistant(False)
+    assert not win.assistant_drawer.isVisible()
+    assert not win.assistant_btn.isChecked()
+    win.close()

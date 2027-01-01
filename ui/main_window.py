@@ -3,6 +3,7 @@
 import logging
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from app import config, database, utils
 from services import backup_service, excel_service
+from ui.assistant_drawer import AssistantDrawer
 from ui.books_page import BooksPage
 from ui.dashboard import DashboardPage
 from ui.issue_book_page import IssueBookPage
@@ -66,9 +68,16 @@ class MainWindow(QMainWindow):
         body.setSpacing(0)
         body.addWidget(self._build_sidebar())
         body.addWidget(self._build_content(), 1)
+        self.assistant_drawer = AssistantDrawer(self)
+        self.assistant_drawer.setVisible(False)
+        self.assistant_drawer.closed.connect(lambda: self.assistant_btn.setChecked(False))
+        body.addWidget(self.assistant_drawer)
         body_widget = QWidget()
         body_widget.setLayout(body)
         root.addWidget(body_widget, 1)
+
+        self.assistant_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+        self.assistant_shortcut.activated.connect(self.toggle_assistant)
 
         self._select_page(0)
 
@@ -86,6 +95,27 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
 
         layout.addStretch()
+
+        self.assistant_btn = QPushButton("Assistant  Ctrl+K")
+        self.assistant_btn.setCheckable(True)
+        self.assistant_btn.setCursor(Qt.PointingHandCursor)
+        self.assistant_btn.setStyleSheet(
+            """
+            QPushButton {
+                background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE;
+                border-radius: 14px; padding: 5px 12px; font-size: 12px; font-weight: 600;
+            }
+            QPushButton:hover {
+                background: #DBEAFE;
+            }
+            QPushButton:checked {
+                background: #2563EB; color: #FFFFFF; border-color: #2563EB;
+            }
+            """
+        )
+        self.assistant_btn.clicked.connect(lambda checked: self.toggle_assistant(checked))
+        layout.addWidget(self.assistant_btn)
+        layout.addSpacing(10)
 
         logo_small = LogoLabel(32)
         layout.addWidget(logo_small)
@@ -240,6 +270,24 @@ class MainWindow(QMainWindow):
             page.refresh()
 
     # -- Public refresh hooks -----------------------------------------------
+    def navigate(self, index: int):
+        self._select_page(index)
+
+    def navigate_to_page(self, index: int, search_text: str = None):
+        self._select_page(index)
+        if search_text:
+            page = self._ensure_page(index)
+            search_input = getattr(page, "search_input", None)
+            if search_input is not None:
+                search_input.setText(search_text)
+
+    def toggle_assistant(self, show: bool | None = None):
+        target = (not self.assistant_drawer.isVisible()) if show is None else bool(show)
+        self.assistant_drawer.setVisible(target)
+        self.assistant_btn.setChecked(target)
+        if target:
+            self.assistant_drawer.focus_input()
+
     def refresh_all(self):
         current = self.stack.currentWidget()
         if current is not None and hasattr(current, "refresh"):
