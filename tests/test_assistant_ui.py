@@ -86,3 +86,21 @@ def test_main_window_assistant_toggle_and_navigation(
     assert not win.assistant_drawer.isVisible()
     assert not win.assistant_btn.isChecked()
     win.close()
+
+
+def test_drawer_preserves_context_across_turns_and_resets_on_clear(
+    qt_app, fresh_db, sample_book, sample_student
+):
+    from ui.assistant_drawer import AssistantDrawer
+
+    fake_window = _FakeMainWindow()
+    drawer = AssistantDrawer(fake_window)
+    drawer.submit_query("Rahul")
+    drawer.submit_query("issue Mathematics to him")
+    card = drawer.last_confirmation_card()
+    assert card is not None
+    assert card.action.kind == "issue"
+    assert card.action.fields["student_id"] == sample_student["id"]
+
+    drawer.clear_chat()
+    assert drawer._context.last_student is None

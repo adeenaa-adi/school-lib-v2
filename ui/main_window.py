@@ -307,6 +307,8 @@ class MainWindow(QMainWindow):
         if issue_page is not None and hasattr(issue_page, "set_default_due_days"):
             issue_page.set_default_due_days(due_days)
         self._refresh_top_bar()
+        if hasattr(self, "assistant_drawer"):
+            self.assistant_drawer.clear_chat()
         self._select_page(0)
 
     def _refresh_top_bar(self):

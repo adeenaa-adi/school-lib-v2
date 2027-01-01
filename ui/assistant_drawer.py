@@ -80,8 +80,8 @@ class _ConfirmationCard(QFrame):
         if self.action.kind == "issue":
             self._add_readonly_row(form, "Student", str(f.get("student_label", "")))
             self._add_readonly_row(form, "Book", str(f.get("book_label", "")))
-            self._add_line_row(form, "issue_date", "Issue Date", str(f.get("issue_date", "")))
-            self._add_line_row(form, "due_date", "Due Date", str(f.get("due_date", "")))
+            self._add_line_row(form, "issue_date", "Issue Date", str(f.get("issue_date", "")), "YYYY-MM-DD")
+            self._add_line_row(form, "due_date", "Due Date", str(f.get("due_date", "")), "YYYY-MM-DD")
             self._add_line_row(form, "remarks", "Remarks", str(f.get("remarks", "")), "Optional")
         elif self.action.kind == "return":
             self._add_readonly_row(form, "Student", str(f.get("student_label", "")))
@@ -91,7 +91,7 @@ class _ConfirmationCard(QFrame):
             if overdue > 0:
                 due_info += f" ({overdue}d overdue)"
             self._add_readonly_row(form, "Due Date", due_info)
-            self._add_line_row(form, "return_date", "Return Date", str(f.get("return_date", "")))
+            self._add_line_row(form, "return_date", "Return Date", str(f.get("return_date", "")), "YYYY-MM-DD")
             self._add_line_row(form, "remarks", "Remarks", str(f.get("remarks", "")), "Optional")
         elif self.action.kind == "add_book":
             self._add_line_row(form, "title", "Title *", str(f.get("title", "")), "Book title")
@@ -209,6 +209,7 @@ class AssistantDrawer(QFrame):
     def __init__(self, main_window, parent=None):
         super().__init__(parent)
         self.main_window = main_window
+        self._context = assistant_service.ConversationContext()
         self._messages: list[QWidget] = []
         self._confirmation_cards: list[_ConfirmationCard] = []
 
@@ -339,6 +340,7 @@ class AssistantDrawer(QFrame):
             widget.deleteLater()
         self._messages.clear()
         self._confirmation_cards.clear()
+        self._context.reset()
         self._add_welcome()
 
     def submit_query(self, text: str) -> None:
@@ -347,7 +349,7 @@ class AssistantDrawer(QFrame):
             return
         self.input_box.clear()
         self._add_user_bubble(query)
-        response = assistant_service.handle_query(query)
+        response = assistant_service.handle_query(query, context=self._context)
         self._add_assistant_bubble(response)
 
     def message_count(self) -> int:
@@ -568,14 +570,16 @@ class AssistantDrawer(QFrame):
 
     def _export_response(self, response: AssistantResponse):
         title = response.export_title or "Assistant Export"
-        slug = "".join(c.lower() if c.isalnum() else "_" for c in title).strip("_") or "assistant_export"
+        slug = "".join(c.lower() if c.isalnum() else "_" for c in title).strip("_")[:60] or "assistant_export"
         filename = f"{slug}_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.xlsx"
 
         def on_ok(path):
-            theme.show_success(self, f"Exported successfully.\nFile saved at:\n{path}")
+            parent = self if self.isVisible() else self.main_window
+            theme.show_success(parent, f"Exported successfully.\nFile saved at:\n{path}")
 
         def on_err(msg):
-            theme.show_error(self, msg)
+            parent = self if self.isVisible() else self.main_window
+            theme.show_error(parent, msg)
 
         run_worker(
             self,

@@ -428,3 +428,245 @@ def test_quoted_destructive_blocked_and_how_to_help_reachable(fresh_db, sample_s
     assert h_promote.pending_action is None
     assert "disabled" not in h_promote.reply.lower()
     assert "student management" in h_promote.reply.lower()
+
+
+def test_greetings_thanks_and_capabilities(fresh_db, sample_book, sample_student):
+    g1 = assistant_service.handle_query("hi")
+    assert g1.pending_action is None
+    assert "no books found" not in g1.reply.lower()
+    assert "books" in g1.reply.lower()
+
+    g2 = assistant_service.handle_query("good morning")
+    assert g2.pending_action is None
+    assert "books" in g2.reply.lower()
+
+    thx = assistant_service.handle_query("thanks")
+    assert thx.pending_action is None
+    assert "welcome" in thx.reply.lower()
+
+    cap = assistant_service.handle_query("what can you do")
+    assert cap.pending_action is None
+    assert "overdue" in cap.reply.lower()
+
+
+def test_direct_book_availability_price_and_stock_no_lookup(fresh_db):
+    book_service.add_book(
+        {
+            "title": "Mathematics",
+            "author": "R.D. Sharma",
+            "category": "Academic",
+            "total_quantity": 5,
+            "price": 495.0,
+            "stock_no": "STK-001",
+        }
+    )
+
+    avail = assistant_service.handle_query("is Mathematics available?")
+    assert "yes" in avail.reply.lower()
+    assert "5" in avail.reply
+
+    copies = assistant_service.handle_query("how many copies of Mathematics left?")
+    assert "5" in copies.reply
+
+    cost = assistant_service.handle_query("how much does Mathematics cost?")
+    assert "495" in cost.reply
+
+    stk = assistant_service.handle_query("STK-001")
+    assert "Mathematics" in stk.reply
+    assert "STK-001" in stk.reply
+
+
+def test_natural_circulation_date_and_who_has_book_queries(
+    fresh_db, sample_book, sample_student
+):
+    from datetime import datetime, timedelta
+    from app import utils
+    from services import issue_service
+
+    today = datetime.now().date()
+    tomorrow = (today + timedelta(days=1)).strftime(utils.DATE_FORMAT)
+    today_s = today.strftime(utils.DATE_FORMAT)
+
+    issue_service.issue_book(sample_student["id"], sample_book["id"], today_s, tomorrow)
+
+    not_ret = assistant_service.handle_query("who hasn't returned their books?")
+    assert len(not_ret.rows) == 1
+    assert not_ret.rows[0]["student_code"] == "STU001"
+
+    still_has = assistant_service.handle_query("who still has books?")
+    assert len(still_has.rows) == 1
+
+    who_book = assistant_service.handle_query("who has Mathematics right now?")
+    assert len(who_book.rows) == 1
+    assert "Rahul" in who_book.reply or who_book.rows[0]["student_name"] == "Rahul"
+
+    iss_today = assistant_service.handle_query("books issued today")
+    assert len(iss_today.rows) == 1
+
+    due_tom = assistant_service.handle_query("books due tomorrow")
+    assert len(due_tom.rows) == 1
+
+    due_wk = assistant_service.handle_query("books due this week")
+    assert len(due_wk.rows) == 1
+
+    # Return and check returned today.
+    issue_service.return_book(iss_today.rows[0]["issue_id"], today_s)
+    ret_today = assistant_service.handle_query("books returned today")
+    assert len(ret_today.rows) == 1
+
+
+def test_student_class_counts_top_readers_categories_and_price_filters(
+    fresh_db, sample_student
+):
+    from services import issue_service
+
+    b1 = book_service.add_book(
+        {"title": "Budget Book", "author": "A", "category": "Fiction", "total_quantity": 3, "price": 150.0}
+    )
+    b2 = book_service.add_book(
+        {"title": "Pricey Book", "author": "B", "category": "Science", "total_quantity": 2, "price": 650.0}
+    )
+    book_service.add_book(
+        {"title": "Old Inactive Book", "author": "C", "category": "History", "total_quantity": 1, "status": "INACTIVE"}
+    )
+    student_service.add_student(
+        {"student_code": "STU002", "name": "Inactive Kid", "class_name": "9", "division": "A", "status": "INACTIVE"}
+    )
+    issue_service.issue_book(sample_student["id"], b1, "2026-07-01", "2026-07-08")
+    issue_service.issue_book(sample_student["id"], b2, "2026-07-01", "2026-07-08")
+
+    cnt = assistant_service.handle_query("how many students in class 10?")
+    assert "1" in cnt.reply
+    assert len(cnt.rows) == 1
+
+    lst = assistant_service.handle_query("list class 10 students")
+    assert len(lst.rows) == 1
+    assert lst.rows[0]["student_code"] == "STU001"
+
+    top = assistant_service.handle_query("who reads the most?")
+    assert len(top.rows) >= 1
+    assert top.rows[0]["student_code"] == "STU001"
+
+    cats = assistant_service.handle_query("list categories")
+    assert any(r["category"] == "Fiction" for r in cats.rows)
+
+    cheap = assistant_service.handle_query("books under 300")
+    assert any(r["title"] == "Budget Book" for r in cheap.rows)
+    assert not any(r["title"] == "Pricey Book" for r in cheap.rows)
+
+    exp = assistant_service.handle_query("books over 400")
+    assert any(r["title"] == "Pricey Book" for r in exp.rows)
+    assert not any(r["title"] == "Budget Book" for r in exp.rows)
+
+    inact_s = assistant_service.handle_query("inactive students")
+    assert any(r["student_code"] == "STU002" for r in inact_s.rows)
+
+    inact_b = assistant_service.handle_query("inactive books")
+    assert any(r["title"] == "Old Inactive Book" for r in inact_b.rows)
+
+
+def test_natural_write_phrasing_without_command_prefix(
+    fresh_db, sample_book, sample_student
+):
+    from services import issue_service
+
+    for prompt in (
+        "Rahul wants to borrow Mathematics",
+        "can I issue Mathematics to STU001?",
+        "STU001 wants Mathematics",
+    ):
+        res = assistant_service.handle_query(prompt)
+        assert res.pending_action is not None, f"Failed for: {prompt}"
+        assert res.pending_action.kind == "issue"
+
+    issue_service.issue_book(sample_student["id"], sample_book["id"], "2026-07-01", "2026-07-08")
+
+    for prompt in (
+        "Rahul is returning his book",
+        "STU001 returned Mathematics",
+        "check in STU001's book",
+    ):
+        res = assistant_service.handle_query(prompt)
+        assert res.pending_action is not None, f"Failed for: {prompt}"
+        assert res.pending_action.kind == "return"
+
+
+def test_universal_smart_lookup_fallback(fresh_db, sample_book, sample_student):
+    r_name = assistant_service.handle_query("Rahul")
+    assert "no books found" not in r_name.reply.lower()
+    assert "Rahul" in r_name.reply
+    assert "STU001" in r_name.reply
+
+    r_code = assistant_service.handle_query("STU001")
+    assert "Rahul" in r_code.reply
+
+    # Ambiguous term matching both a student and a book author.
+    student_service.add_student(
+        {"student_code": "STU020", "name": "Aarav Sharma", "class_name": "8", "division": "A"}
+    )
+    both = assistant_service.handle_query("Sharma")
+    assert "student" in both.reply.lower() and "book" in both.reply.lower()
+    assert len(both.choices) >= 2
+
+
+def test_multi_turn_conversation_memory(fresh_db, sample_book, sample_student):
+    from services import issue_service
+
+    b2 = book_service.add_book(
+        {"title": "Physics Basics", "author": "Verma", "category": "Science", "total_quantity": 3}
+    )
+    s2 = student_service.add_student(
+        {"student_code": "STU002", "name": "Meera", "class_name": "9", "division": "B"}
+    )
+
+    # 1) Student memory: show Rahul -> issue Mathematics to him -> what else does he have -> return his book
+    ctx = assistant_service.ConversationContext()
+    r1 = assistant_service.handle_query("show Rahul", context=ctx)
+    assert "Rahul" in r1.reply
+    assert ctx.last_student is not None and ctx.last_student["student_code"] == "STU001"
+
+    r2 = assistant_service.handle_query("issue Mathematics to him", context=ctx)
+    assert r2.pending_action is not None and r2.pending_action.kind == "issue"
+    assert r2.pending_action.fields["student_id"] == sample_student["id"]
+    done = assistant_service.execute_action(r2.pending_action)
+    assert done.ok is True
+
+    r3 = assistant_service.handle_query("what else does he have?", context=ctx)
+    assert len(r3.rows) == 1
+
+    r4 = assistant_service.handle_query("return his book", context=ctx)
+    assert r4.pending_action is not None and r4.pending_action.kind == "return"
+
+    # 2) Book memory: is Mathematics available? -> issue it to STU002
+    ctx2 = assistant_service.ConversationContext()
+    rb1 = assistant_service.handle_query("is Mathematics available?", context=ctx2)
+    assert ctx2.last_book is not None and ctx2.last_book["id"] == sample_book["id"]
+    rb2 = assistant_service.handle_query("issue it to STU002", context=ctx2)
+    assert rb2.pending_action is not None and rb2.pending_action.kind == "issue"
+    assert rb2.pending_action.fields["book_id"] == sample_book["id"]
+    assert rb2.pending_action.fields["student_id"] == s2
+
+    # 3) Overdue -> only class 10 -> draft notice for them
+    from app import utils
+    issue_service.return_book(r4.pending_action.fields["issue_id"], utils.today_str())
+    issue_service.issue_book(sample_student["id"], sample_book["id"], "2020-01-01", "2020-01-08")
+    issue_service.issue_book(s2, b2, "2020-01-01", "2020-01-08")
+    ctx3 = assistant_service.ConversationContext()
+    ov_all = assistant_service.handle_query("overdue books", context=ctx3)
+    assert len(ov_all.rows) == 2
+    ov_10 = assistant_service.handle_query("only class 10", context=ctx3)
+    assert len(ov_10.rows) == 1
+    assert ov_10.rows[0]["student_code"] == "STU001"
+    notice = assistant_service.handle_query("draft notice for them", context=ctx3)
+    assert notice.copy_text is not None
+    assert "Rahul" in notice.copy_text
+    assert "Meera" not in notice.copy_text
+
+    # 4) Ordinal reference: pending returns -> return the first one
+    ctx4 = assistant_service.ConversationContext()
+    pend = assistant_service.handle_query("pending returns", context=ctx4)
+    assert len(pend.rows) == 2
+    ret_first = assistant_service.handle_query("return the first one", context=ctx4)
+    assert ret_first.pending_action is not None
+    assert ret_first.pending_action.kind == "return"
+    assert ret_first.pending_action.fields["issue_id"] == pend.rows[0]["issue_id"]
