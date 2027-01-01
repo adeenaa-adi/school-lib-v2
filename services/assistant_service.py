@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 
 from app import config, database, utils
-from services import ServiceError, book_service, report_service, student_service
+from services import ServiceError, book_service, issue_service, report_service, student_service
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -942,6 +942,376 @@ def _handle_book_search(raw_text: str, norm_text: str) -> AssistantResponse:
     )
 
 
+# ---------------------------------------------------------------------------
+# Write Intent Staging (NEVER mutates the database)
+# ---------------------------------------------------------------------------
+def _make_issue_action(student: dict, book: dict) -> PendingAction:
+    due_days = utils.get_int_setting("default_due_days", 7, 1, 365)
+    today = datetime.now().date()
+    issue_date = today.strftime(utils.DATE_FORMAT)
+    due_date = (today + timedelta(days=due_days)).strftime(utils.DATE_FORMAT)
+    student_label = f"{student['name']} ({student['student_code']})"
+    book_label = f"{book['title']} (avail: {book.get('available_quantity', 0)})"
+    return PendingAction(
+        kind="issue",
+        summary=f"Issue \"{book['title']}\" to {student_label}",
+        fields={
+            "student_id": student["id"],
+            "student_label": student_label,
+            "book_id": book["id"],
+            "book_label": book_label,
+            "issue_date": issue_date,
+            "due_date": due_date,
+            "remarks": "",
+        },
+    )
+
+
+def _make_return_action(rec: dict) -> PendingAction:
+    student_label = f"{rec['student_name']} ({rec['student_code']})"
+    book_label = rec["book_title"]
+    return PendingAction(
+        kind="return",
+        summary=f"Return \"{book_label}\" from {student_label}",
+        fields={
+            "issue_id": rec["issue_id"],
+            "student_label": student_label,
+            "book_label": book_label,
+            "issue_date": rec.get("issue_date") or "",
+            "due_date": rec.get("due_date") or "",
+            "overdue_days": rec.get("overdue_days", 0),
+            "return_date": utils.today_str(),
+            "remarks": "",
+        },
+    )
+
+
+def _handle_issue_intent(raw_text: str) -> AssistantResponse:
+    m = re.match(
+        r"^\s*(?:issue|isue|lend|give)\s+(.+?)\s+(?:to|for)\s+(.+?)\s*$",
+        raw_text,
+        re.IGNORECASE,
+    )
+    book_part = student_part = ""
+    if m:
+        book_part = m.group(1).strip().strip("'\"")
+        student_part = m.group(2).strip().strip("'\"")
+    else:
+        # Handle reversed: "give STU001 Mathematics"
+        m_rev = re.match(
+            r"^\s*(?:issue|isue|lend|give)\s+([A-Za-z]{2,}\d+|[A-Za-z]+-\d+)\s+(.+?)\s*$",
+            raw_text,
+            re.IGNORECASE,
+        )
+        if m_rev:
+            student_part = m_rev.group(1).strip()
+            book_part = m_rev.group(2).strip().strip("'\"")
+        else:
+            return AssistantResponse(
+                reply=(
+                    "To issue a book, tell me the book and student, e.g.\n"
+                    "• issue Mathematics to STU001"
+                ),
+                nav_target=(3, "Open Issue Book"),
+            )
+
+    students = resolve_students(student_part, active_only=True, limit=MAX_CHOICES)
+    if not students:
+        return AssistantResponse(
+            reply=f"I couldn't find an active student matching '{student_part}'.",
+            nav_target=(2, "Open Students"),
+        )
+    if len(students) > 1:
+        return AssistantResponse(
+            reply=f"Multiple students match '{student_part}'. Which student?",
+            choices=[
+                ActionChoice(
+                    label=f"{s['name']} ({s['student_code']} · {s.get('class_name') or '-'} {s.get('division') or ''})".strip(),
+                    query_override=f"issue {book_part} to {s['student_code']}",
+                )
+                for s in students[:MAX_CHOICES]
+            ],
+        )
+
+    student = students[0]
+    books = resolve_books(book_part, active_only=True, available_only=True, limit=MAX_CHOICES)
+    if not books:
+        any_books = resolve_books(book_part, active_only=True, available_only=False, limit=1)
+        if any_books:
+            return AssistantResponse(
+                reply=f"\"{any_books[0]['title']}\" has 0 available copies right now.",
+                nav_target=(1, "Open Books"),
+            )
+        return AssistantResponse(
+            reply=f"I couldn't find an available book matching '{book_part}'.",
+            nav_target=(1, "Open Books"),
+        )
+    if len(books) > 1:
+        return AssistantResponse(
+            reply=f"Multiple available books match '{book_part}' for {student['name']}. Which book?",
+            choices=[
+                ActionChoice(
+                    label=f"{b['title']} ({b.get('author') or '-'} · {b.get('available_quantity', 0)} avail)",
+                    resolved_action=_make_issue_action(student, b),
+                )
+                for b in books[:MAX_CHOICES]
+            ],
+        )
+
+    action = _make_issue_action(student, books[0])
+    return AssistantResponse(
+        reply="Please confirm issuing this book:",
+        pending_action=action,
+    )
+
+
+def _handle_return_intent(raw_text: str) -> AssistantResponse:
+    m_from = re.match(
+        r"^\s*(?:return|retun|retrun)\s+(.+?)\s+from\s+(.+?)\s*$",
+        raw_text,
+        re.IGNORECASE,
+    )
+    student_query = ""
+    book_query = ""
+    if m_from:
+        book_query = re.sub(r"\bbooks?\b", "", m_from.group(1), flags=re.IGNORECASE).strip(" '\"?.")
+        student_query = m_from.group(2).strip(" '\"?.")
+    else:
+        body = re.sub(r"^\s*(?:return|retun|retrun)\s+", "", raw_text, flags=re.IGNORECASE).strip()
+        body = re.sub(r"'s\s+books?\b|\bbooks?\b", "", body, flags=re.IGNORECASE).strip(" '\"?.")
+        code = _extract_student_code(body)
+        if code:
+            student_query = code
+            rest = re.sub(re.escape(code), "", body, flags=re.IGNORECASE).strip()
+            book_query = rest
+        else:
+            student_query = body
+
+    if not student_query and not book_query:
+        return AssistantResponse(
+            reply="Tell me the student ID/name or book title to return, e.g. 'return STU001 book'.",
+            nav_target=(4, "Open Return Book"),
+        )
+
+    active_rows = _query_issues_filtered(overdue_only=False)
+    matches = []
+    sq = student_query.lower()
+    bq = book_query.lower()
+    for rec in active_rows:
+        s_ok = True
+        b_ok = True
+        if sq:
+            s_ok = (
+                sq == (rec.get("student_code") or "").lower()
+                or sq in (rec.get("student_name") or "").lower()
+                or _fuzzy_score(sq, rec.get("student_name") or "") >= 0.72
+            )
+        if bq:
+            b_ok = (
+                bq in (rec.get("book_title") or "").lower()
+                or _fuzzy_score(bq, rec.get("book_title") or "") >= 0.65
+            )
+        if s_ok and b_ok:
+            matches.append(rec)
+
+    # If treating body as student didn't match, try matching as a book title.
+    if not matches and student_query and not book_query:
+        for rec in active_rows:
+            if (
+                sq in (rec.get("book_title") or "").lower()
+                or _fuzzy_score(sq, rec.get("book_title") or "") >= 0.65
+            ):
+                matches.append(rec)
+
+    if not matches:
+        return AssistantResponse(
+            reply=f"No active issued book found matching '{raw_text}'.",
+            nav_target=(4, "Open Return Book"),
+        )
+    if len(matches) > 1:
+        return AssistantResponse(
+            reply=f"Found {len(matches)} active issued book(s). Pick the one to return:",
+            choices=[
+                ActionChoice(
+                    label=f"{r['book_title']} — {r['student_name']} ({r['student_code']})",
+                    resolved_action=_make_return_action(r),
+                )
+                for r in matches[:MAX_CHOICES]
+            ],
+        )
+
+    return AssistantResponse(
+        reply="Please confirm returning this book:",
+        pending_action=_make_return_action(matches[0]),
+    )
+
+
+def _handle_add_book_intent(raw_text: str) -> AssistantResponse:
+    body = re.sub(
+        r"^\s*(?:add|create)\s+(?:a\s+|new\s+)?book\b",
+        "",
+        raw_text,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    fields = {
+        "title": "",
+        "author": "",
+        "category": "",
+        "total_quantity": 1,
+        "price": 0.0,
+        "stock_no": "",
+    }
+    if body:
+        # Extract key/value markers cleanly from right to left using positions.
+        marker_re = re.compile(
+            r"\b(?:by|author|category|cat|qty|quantity|copies|price|stock\s+no|stock)\b",
+            re.IGNORECASE,
+        )
+        matches = list(marker_re.finditer(body))
+        if matches:
+            fields["title"] = body[:matches[0].start()].strip(" ,;:'\"")
+            for idx, m in enumerate(matches):
+                key = m.group(0).lower().strip()
+                start = m.end()
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(body)
+                val = body[start:end].strip(" ,;:'\"")
+                if key in ("by", "author"):
+                    fields["author"] = val
+                elif key in ("category", "cat"):
+                    fields["category"] = val
+                elif key in ("qty", "quantity", "copies"):
+                    num_m = re.search(r"-?\d+", val)
+                    if num_m:
+                        fields["total_quantity"] = int(num_m.group(0))
+                elif key == "price":
+                    num_m = re.search(r"-?\d+(?:\.\d+)?", val)
+                    if num_m:
+                        fields["price"] = float(num_m.group(0))
+                elif key in ("stock", "stock no"):
+                    fields["stock_no"] = val
+        else:
+            fields["title"] = body.strip(" ,;:'\"")
+
+    summary = f"Add book: {fields['title']}" if fields["title"] else "Quick Add New Book"
+    return AssistantResponse(
+        reply="Review or edit the book details below, then click Confirm.",
+        pending_action=PendingAction(kind="add_book", summary=summary, fields=fields),
+    )
+
+
+def _handle_add_student_intent(raw_text: str) -> AssistantResponse:
+    body = re.sub(
+        r"^\s*(?:add|create)\s+(?:a\s+|new\s+)?student\b",
+        "",
+        raw_text,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    fields = {
+        "student_code": "",
+        "name": "",
+        "class_name": "",
+        "division": "",
+    }
+    if body:
+        m_cls = re.search(r"\b(?:class|std|grade)\s+([A-Za-z0-9]+)(?:\s+(?:div(?:ision)?\s+)?([A-Za-z]))?\b", body, re.IGNORECASE)
+        if m_cls:
+            fields["class_name"] = m_cls.group(1).strip()
+            if m_cls.group(2):
+                fields["division"] = m_cls.group(2).strip().upper()
+            body = (body[:m_cls.start()] + " " + body[m_cls.end():]).strip()
+
+        if not fields["division"]:
+            m_div = re.search(r"\bdiv(?:ision)?\s+([A-Za-z])\b", body, re.IGNORECASE)
+            if m_div:
+                fields["division"] = m_div.group(1).strip().upper()
+                body = (body[:m_div.start()] + " " + body[m_div.end():]).strip()
+
+        tokens = body.split()
+        if tokens and _CODE_RE.match(tokens[0]):
+            fields["student_code"] = tokens[0].upper()
+            fields["name"] = " ".join(tokens[1:]).strip(" ,;:'\"")
+        else:
+            fields["name"] = " ".join(tokens).strip(" ,;:'\"")
+
+    summary = (
+        f"Add student: {fields['name']} ({fields['student_code']})"
+        if fields["name"] and fields["student_code"]
+        else f"Add student: {fields['name']}" if fields["name"]
+        else "Quick Add New Student"
+    )
+    return AssistantResponse(
+        reply="Review or edit the student details below, then click Confirm.",
+        pending_action=PendingAction(kind="add_student", summary=summary, fields=fields),
+    )
+
+
+def execute_action(action: PendingAction) -> AssistantResponse:
+    """Execute a confirmed ``PendingAction`` through the existing service layer."""
+    if action is None:
+        return AssistantResponse(reply="No action to execute.", ok=False)
+
+    f = action.fields or {}
+    try:
+        if action.kind == "issue":
+            issue_id = issue_service.issue_book(
+                student_id=f.get("student_id"),
+                book_id=f.get("book_id"),
+                issue_date=str(f.get("issue_date") or utils.today_str()).strip(),
+                due_date=str(f.get("due_date") or "").strip() or None,
+                remarks=str(f.get("remarks") or ""),
+            )
+            return AssistantResponse(
+                reply=f"Issued successfully (Issue ID #{issue_id}).",
+                ok=True,
+            )
+
+        if action.kind == "return":
+            remarks_raw = str(f.get("remarks") or "").strip()
+            issue_service.return_book(
+                issue_id=f.get("issue_id"),
+                return_date=str(f.get("return_date") or utils.today_str()).strip(),
+                remarks=remarks_raw or None,
+            )
+            return AssistantResponse(
+                reply=f"Book returned successfully (Issue ID #{f.get('issue_id')}).",
+                ok=True,
+            )
+
+        if action.kind == "add_book":
+            book_id = book_service.add_book({
+                "title": str(f.get("title") or "").strip(),
+                "author": str(f.get("author") or "").strip(),
+                "category": str(f.get("category") or "").strip(),
+                "total_quantity": f.get("total_quantity", 1),
+                "price": f.get("price", 0.0),
+                "stock_no": str(f.get("stock_no") or "").strip(),
+            })
+            return AssistantResponse(
+                reply=f"Added book \"{f.get('title', '').strip()}\" (ID #{book_id}).",
+                ok=True,
+            )
+
+        if action.kind == "add_student":
+            student_id = student_service.add_student({
+                "student_code": str(f.get("student_code") or "").strip().upper(),
+                "name": str(f.get("name") or "").strip(),
+                "class_name": str(f.get("class_name") or "").strip(),
+                "division": str(f.get("division") or "").strip().upper(),
+            })
+            return AssistantResponse(
+                reply=f"Added student \"{f.get('name', '').strip()}\" ({str(f.get('student_code') or '').strip().upper()}, ID #{student_id}).",
+                ok=True,
+            )
+
+        return AssistantResponse(reply=f"Unsupported action type: {action.kind}", ok=False)
+    except ServiceError as exc:
+        return AssistantResponse(reply=str(exc), ok=False)
+    except (ValueError, TypeError) as exc:
+        return AssistantResponse(reply=f"Invalid input: {exc}", ok=False)
+
+
 def handle_query(text: str) -> AssistantResponse:
     """Process a natural-language query or command and return a response."""
     raw = (text or "").strip()
@@ -963,8 +1333,22 @@ def handle_query(text: str) -> AssistantResponse:
         return blocked
 
     tokens = set(norm.split())
+    first_words = norm.split()[:2]
 
-    # 1) Read intents in priority order.
+    # 1) Write intents (always staged behind PendingAction or choices).
+    if first_words and first_words[0] in ("add", "create") and len(first_words) >= 2:
+        if first_words[1] in ("book", "books"):
+            return _handle_add_book_intent(raw)
+        if first_words[1] in ("student", "students"):
+            return _handle_add_student_intent(raw)
+
+    if first_words and first_words[0] in ("issue", "lend", "give") and "most" not in tokens:
+        return _handle_issue_intent(raw)
+
+    if first_words and first_words[0] == "return" and "pending" not in tokens and "returns" not in first_words:
+        return _handle_return_intent(raw)
+
+    # 2) Read intents in priority order.
     if ("notice" in tokens or "reminder" in tokens) and ("overdue" in tokens or "draft" in tokens or "write" in tokens or "create" in tokens or "notice" in tokens or "reminder" in tokens):
         return _handle_overdue_notice(norm)
 

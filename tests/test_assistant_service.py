@@ -154,3 +154,117 @@ def test_summary_student_lookup_most_issued_recommendations_and_help(
 
     help_res = assistant_service.handle_query("how do I import excel")
     assert "excel" in help_res.reply.lower()
+
+
+def test_issue_single_match_creates_pending_action_and_executes(
+    fresh_db, sample_book, sample_student
+):
+    res = assistant_service.handle_query("issue Mathematics to STU001")
+    assert res.pending_action is not None
+    assert res.pending_action.kind == "issue"
+    assert res.pending_action.fields["student_id"] == sample_student["id"]
+    assert res.pending_action.fields["book_id"] == sample_book["id"]
+    # handle_query must NEVER mutate the DB before confirmation
+    assert book_service.get_book(sample_book["id"])["available_quantity"] == 5
+
+    done = assistant_service.execute_action(res.pending_action)
+    assert done.ok is True
+    assert book_service.get_book(sample_book["id"])["available_quantity"] == 4
+
+    # Re-executing duplicate active issue returns ok=False with friendly error
+    dup = assistant_service.execute_action(res.pending_action)
+    assert dup.ok is False
+    assert "already" in dup.reply.lower()
+
+
+def test_issue_two_sided_disambiguation_resolves_step_by_step(fresh_db):
+    s1 = student_service.add_student(
+        {"student_code": "STU101", "name": "Rahul Sharma", "class_name": "10", "division": "A"}
+    )
+    student_service.add_student(
+        {"student_code": "STU102", "name": "Rahul Verma", "class_name": "9", "division": "B"}
+    )
+    b1 = book_service.add_book(
+        {"title": "Physics Vol 1", "author": "Verma", "category": "Science", "total_quantity": 3}
+    )
+    book_service.add_book(
+        {"title": "Physics Vol 2", "author": "Verma", "category": "Science", "total_quantity": 3}
+    )
+
+    step1 = assistant_service.handle_query("issue Physics to Rahul")
+    assert step1.pending_action is None
+    assert len(step1.choices) == 2
+    assert step1.choices[0].query_override is not None
+
+    step2 = assistant_service.handle_query(step1.choices[0].query_override)
+    assert step2.pending_action is None
+    assert len(step2.choices) == 2
+
+    choice_b1 = next(c for c in step2.choices if "Vol 1" in c.label)
+    if choice_b1.resolved_action is not None:
+        action = choice_b1.resolved_action
+    else:
+        step3 = assistant_service.handle_query(choice_b1.query_override)
+        action = step3.pending_action
+    assert action is not None and action.kind == "issue"
+    assert action.fields["student_id"] == s1
+    assert action.fields["book_id"] == b1
+
+
+def test_return_single_and_multi_issue_disambiguation(
+    fresh_db, sample_book, sample_student
+):
+    from services import issue_service
+
+    b2 = book_service.add_book(
+        {"title": "Chemistry", "author": "Morrison", "category": "Science", "total_quantity": 2}
+    )
+    issue_service.issue_book(sample_student["id"], sample_book["id"], "2026-07-01", "2026-07-08")
+    issue_service.issue_book(sample_student["id"], b2, "2026-07-01", "2026-07-08")
+
+    amb = assistant_service.handle_query("return STU001 book")
+    assert amb.pending_action is None
+    assert len(amb.choices) == 2
+
+    chosen = amb.choices[0].resolved_action
+    assert chosen is not None and chosen.kind == "return"
+    done = assistant_service.execute_action(chosen)
+    assert done.ok is True
+
+
+def test_quick_add_book_and_student_bare_and_parsed(fresh_db):
+    bare_book = assistant_service.handle_query("add book")
+    assert bare_book.pending_action is not None
+    assert bare_book.pending_action.kind == "add_book"
+    assert bare_book.pending_action.fields["total_quantity"] == 1
+
+    parsed_book = assistant_service.handle_query(
+        "add book Clean Code by Robert Martin category Computer Science qty 4 price 450.50 stock STK-99"
+    )
+    f = parsed_book.pending_action.fields
+    assert f["title"] == "Clean Code"
+    assert f["author"] == "Robert Martin"
+    assert f["category"] == "Computer Science"
+    assert f["total_quantity"] == 4
+    assert float(f["price"]) == 450.50
+    assert f["stock_no"] == "STK-99"
+    done_b = assistant_service.execute_action(parsed_book.pending_action)
+    assert done_b.ok is True
+    assert len(book_service.get_books("Clean Code")) == 1
+
+    bare_stu = assistant_service.handle_query("add student")
+    assert bare_stu.pending_action is not None
+    assert bare_stu.pending_action.kind == "add_student"
+
+    parsed_stu = assistant_service.handle_query("add student STU055 Arjun Patel class 8 B")
+    sf = parsed_stu.pending_action.fields
+    assert sf["student_code"] == "STU055"
+    assert sf["name"] == "Arjun Patel"
+    assert sf["class_name"] == "8"
+    assert sf["division"] == "B"
+    done_s = assistant_service.execute_action(parsed_stu.pending_action)
+    assert done_s.ok is True
+
+    # Duplicate student code fails gracefully
+    dup_s = assistant_service.execute_action(parsed_stu.pending_action)
+    assert dup_s.ok is False
