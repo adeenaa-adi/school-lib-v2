@@ -1,4 +1,4 @@
-# School Library Management System
+# School Library Management System-
 
 An offline desktop application for managing school library operations. Built with Python, PySide6, and SQLite.
 
