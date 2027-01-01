@@ -10,38 +10,59 @@ logger = logging.getLogger(__name__)
 
 
 def get_students(search: str = "", status: str = None, class_name: str = None,
-                 division: str = None):
+                 division: str = None, limit: int = None):
     """Return students matching the search text and filters."""
+    term = (search or "").strip()
     clauses = []
     params = []
 
-    if search and search.strip():
-        like = utils.like_pattern(search)
-        clauses.append(
-            "(student_code LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\' "
-            "OR class_name LIKE ? ESCAPE '\\' OR division LIKE ? ESCAPE '\\')"
-        )
-        params.extend([like, like, like, like])
-
     if status in (config.STATUS_ACTIVE, config.STATUS_INACTIVE):
-        clauses.append("status = ?")
+        clauses.append("s.status = ?")
         params.append(status)
 
     if class_name:
-        clauses.append("class_name = ?")
+        clauses.append("s.class_name = ?")
         params.append(class_name)
 
     if division:
-        clauses.append("division = ?")
+        clauses.append("s.division = ?")
         params.append(division)
 
+    sort_in_python = False
+    if len(term) >= 3:
+        clauses.insert(0, "students_fts MATCH ?")
+        params.insert(0, utils.fts_phrase(term))
+        from_sql = "FROM students_fts f JOIN students s ON s.id = f.rowid"
+        sort_in_python = limit is not None
+    elif term:
+        like = utils.like_pattern(term)
+        clauses.insert(
+            0,
+            "(s.student_code LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\' "
+            "OR s.class_name LIKE ? ESCAPE '\\' OR s.division LIKE ? ESCAPE '\\')",
+        )
+        params[0:0] = [like, like, like, like]
+        from_sql = "FROM students s"
+        sort_in_python = limit is not None
+    else:
+        from_sql = "FROM students s"
+
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    query = f"SELECT * FROM students {where} ORDER BY name ASC"
+    order_sql = "" if sort_in_python else " ORDER BY s.name ASC"
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = " LIMIT ?"
+        params.append(int(limit))
+
+    query = f"SELECT s.* {from_sql} {where}{order_sql}{limit_sql}"
     try:
         rows = database.fetch_all(query, tuple(params))
     except database.DatabaseError as exc:
         raise ServiceError("Unable to load student records.") from exc
-    return [_upper_division(dict(r)) for r in rows]
+    result = [_upper_division(dict(r)) for r in rows]
+    if sort_in_python:
+        result.sort(key=lambda r: (r.get("name") or ""))
+    return result
 
 
 def get_student(student_id: int):
@@ -52,20 +73,9 @@ def get_student(student_id: int):
     return _upper_division(utils.row_to_dict(row))
 
 
-def get_active_students(search: str = ""):
+def get_active_students(search: str = "", limit: int = None):
     """Active students matching the search text (for the Issue screen)."""
-    like = utils.like_pattern(search) if search else "%"
-    query = (
-        "SELECT * FROM students WHERE status = 'ACTIVE' AND "
-        "(student_code LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\' "
-        "OR class_name LIKE ? ESCAPE '\\' OR division LIKE ? ESCAPE '\\') "
-        "ORDER BY name ASC"
-    )
-    try:
-        rows = database.fetch_all(query, (like, like, like, like))
-    except database.DatabaseError as exc:
-        raise ServiceError("Unable to load active students.") from exc
-    return [_upper_division(dict(r)) for r in rows]
+    return get_students(search=search, status=config.STATUS_ACTIVE, limit=limit)
 
 
 def add_student(data: dict) -> int:
@@ -222,10 +232,21 @@ def import_students_batch(students: list[dict]) -> dict:
     error_details = []
 
     existing = {}
+    candidate_codes = list({
+        (d.get("student_code") or "").strip().upper()
+        for d in students
+        if (d.get("student_code") or "").strip()
+    })
     try:
-        for r in database.fetch_all("SELECT * FROM students"):
-            d = dict(r)
-            existing[(d["student_code"] or "").strip().upper()] = d
+        for i in range(0, len(candidate_codes), 500):
+            chunk = candidate_codes[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for r in database.fetch_all(
+                f"SELECT * FROM students WHERE student_code IN ({placeholders})",
+                tuple(chunk),
+            ):
+                d = dict(r)
+                existing[(d["student_code"] or "").strip().upper()] = d
     except database.DatabaseError as exc:
         raise ServiceError("Unable to load existing students.") from exc
 

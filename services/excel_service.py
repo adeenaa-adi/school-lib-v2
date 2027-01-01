@@ -12,6 +12,7 @@ from datetime import datetime
 
 import openpyxl
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -304,29 +305,27 @@ def export_rows(columns, rows, filename: str, sheet_title: str = "Report",
     columns by position using each dict's values in insertion order. Returns
     the saved file path.
     """
-    workbook = Workbook()
-    worksheet = workbook.active
-    worksheet.title = _safe_sheet_name(sheet_title)
+    workbook = Workbook(write_only=True)
+    worksheet = workbook.create_sheet(title=_safe_sheet_name(sheet_title))
 
-    start_row = 1
     school = utils.get_setting("school_name", "")
     library = utils.get_setting("library_name", "")
     heading = report_title or sheet_title
 
-    # Title + metadata block.
-    worksheet.cell(row=1, column=1, value=f"{heading}").font = _TITLE_FONT
+    title_cell = WriteOnlyCell(worksheet, value=f"{heading}")
+    title_cell.font = _TITLE_FONT
     meta = []
     if school:
         meta.append(school)
     if library:
         meta.append(library)
-    if meta:
-        worksheet.cell(row=2, column=1, value=" — ".join(meta))
-    worksheet.cell(row=3, column=1,
-                   value=f"Exported on: {utils.now_timestamp()}")
-    start_row = 5
-
-    _write_table(worksheet, columns, rows, start_row)
+    pre_rows = [
+        [title_cell],
+        [" — ".join(meta)] if meta else [],
+        [f"Exported on: {utils.now_timestamp()}"],
+        [],
+    ]
+    _write_table_stream(worksheet, columns, rows, pre_rows=pre_rows)
 
     path = _export_path(filename)
     try:
@@ -386,51 +385,52 @@ def export_full_backup(directory: str = None) -> str:
 
     Saved in the backups folder by default. Returns the saved path.
     """
-    workbook = Workbook()
+    workbook = Workbook(write_only=True)
 
     # Books sheet
-    ws_books = workbook.active
-    ws_books.title = "Books"
+    ws_books = workbook.create_sheet("Books")
     book_cols = ["Book ID", "Title", "Author", "Category",
                  "Total Quantity", "Available Quantity", "Stock no", "Price",
                  "Status", "Created At", "Updated At"]
-    _write_table(ws_books, book_cols,
-                 [{
-                     "id": r["id"], "title": r["title"],
-                     "author": r["author"], "category": r["category"],
-                     "total_quantity": r["total_quantity"],
-                     "available_quantity": r["available_quantity"],
-                     "stock_no": r["stock_no"] or "",
-                     "price": r["price"],
-                     "status": r["status"],
-                     "created_at": r["created_at"],
-                     "updated_at": r["updated_at"],
-                 } for r in database.fetch_all("SELECT * FROM books ORDER BY id")],
-                 1)
+    _write_table_stream(
+        ws_books,
+        book_cols,
+        [{
+            "id": r["id"], "title": r["title"],
+            "author": r["author"], "category": r["category"],
+            "total_quantity": r["total_quantity"],
+            "available_quantity": r["available_quantity"],
+            "stock_no": r["stock_no"] or "",
+            "price": r["price"],
+            "status": r["status"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        } for r in database.fetch_all("SELECT * FROM books ORDER BY id")],
+    )
 
     # Students sheet
     ws_students = workbook.create_sheet("Students")
     student_cols = ["Student ID", "Name", "Class", "Division",
                     "Status", "Created At", "Updated At"]
-    _write_table(
-        ws_students, student_cols,
+    _write_table_stream(
+        ws_students,
+        student_cols,
         [_student_backup_row(r) for r in database.fetch_all("SELECT * FROM students ORDER BY id")],
-        1,
     )
 
     # Book issues sheet
     ws_issues = workbook.create_sheet("Book Issues")
     issue_cols = ["Issue ID", "Student ID", "Student Name", "Book Title",
                   "Issue Date", "Due Date", "Return Date", "Status", "Remarks"]
-    _write_table(ws_issues, issue_cols, _issue_backup_rows(), 1)
+    _write_table_stream(ws_issues, issue_cols, _issue_backup_rows())
 
     # Settings sheet
     ws_settings = workbook.create_sheet("Settings")
-    _write_table(
-        ws_settings, ["Setting Key", "Setting Value"],
+    _write_table_stream(
+        ws_settings,
+        ["Setting Key", "Setting Value"],
         [dict(r) for r in database.fetch_all(
             "SELECT setting_key, setting_value FROM settings ORDER BY setting_key")],
-        1,
     )
 
     target_dir = utils.resolve_dir(
@@ -477,22 +477,14 @@ def _issue_backup_rows():
     return [dict(r) for r in rows]
 
 
-def _write_table(worksheet, columns, rows, start_row):
-    """Write a header row + data rows and auto-size columns in one pass."""
-    max_widths = [len(str(h)) for h in columns]
-    for col_idx, header in enumerate(columns, start=1):
-        cell = worksheet.cell(row=start_row, column=col_idx, value=header)
-        cell.fill = _HEADER_FILL
-        cell.font = _HEADER_FONT
-        cell.alignment = Alignment(horizontal="center")
-
+def _write_table_stream(worksheet, columns, rows, pre_rows=None):
+    """Stream headers + rows to a write_only worksheet with auto-sized widths."""
     col_count = len(columns)
-    for r_offset, row in enumerate(rows, start=1):
+    max_widths = [len(str(h)) for h in columns]
+    for row in rows:
         for col_idx, value in enumerate(row.values()):
             if col_idx >= col_count:
                 break
-            worksheet.cell(row=start_row + r_offset, column=col_idx + 1,
-                           value=value)
             if value is not None:
                 length = len(str(value))
                 if length > max_widths[col_idx]:
@@ -501,6 +493,22 @@ def _write_table(worksheet, columns, rows, start_row):
     for col_idx, width in enumerate(max_widths):
         letter = get_column_letter(col_idx + 1)
         worksheet.column_dimensions[letter].width = min(width + 4, 45)
+
+    if pre_rows:
+        for pre in pre_rows:
+            worksheet.append(pre)
+
+    header_cells = []
+    for header in columns:
+        cell = WriteOnlyCell(worksheet, value=header)
+        cell.fill = _HEADER_FILL
+        cell.font = _HEADER_FONT
+        cell.alignment = Alignment(horizontal="center")
+        header_cells.append(cell)
+    worksheet.append(header_cells)
+
+    for row in rows:
+        worksheet.append(list(row.values())[:col_count])
 
 
 def _open_workbook(file_path: str):

@@ -148,6 +148,56 @@ class TestBookService:
         books = book_service.get_active_available_books()
         assert len(books) >= 1
 
+    def test_fts_substring_author_and_category_search(self, fresh_db):
+        book_service.add_book({
+            "title": "Mathematics", "author": "R.D. Sharma",
+            "category": "Academic", "total_quantity": 3,
+        })
+        assert [b["title"] for b in book_service.get_books(search="matics")] == ["Mathematics"]
+        assert [b["title"] for b in book_service.get_books(search="Sharma")] == ["Mathematics"]
+        assert [b["title"] for b in book_service.get_books(search="Academic")] == ["Mathematics"]
+
+    def test_fts_quotes_and_operators_treated_literally(self, fresh_db):
+        book_service.add_book({
+            "title": 'Say "Hello" World', "author": "C++ AND OR",
+            "total_quantity": 2,
+        })
+        assert len(book_service.get_books(search='"Hello"')) == 1
+        assert len(book_service.get_books(search="C++ AND")) == 1
+
+    def test_short_two_char_search_falls_back_to_like(self, fresh_db):
+        book_service.add_book({"title": "Mathematics", "total_quantity": 1})
+        book_service.add_book({"title": "History", "total_quantity": 1})
+        assert [b["title"] for b in book_service.get_books(search="Ma")] == ["Mathematics"]
+
+    def test_limit_caps_results(self, fresh_db):
+        for name in ("Alpha Book", "Beta Book", "Gamma Book"):
+            book_service.add_book({"title": name, "total_quantity": 1})
+        assert len(book_service.get_books(limit=2)) == 2
+        assert len(book_service.get_books(search="Book", limit=2)) == 2
+        assert len(book_service.get_active_available_books(limit=1)) == 1
+
+    def test_fts_stays_in_sync_on_update_and_delete(self, fresh_db):
+        from app import database
+
+        bid = book_service.add_book({
+            "title": "Old Physics", "author": "Newton",
+            "category": "Science", "total_quantity": 2,
+        })
+        book_service.update_book(bid, {
+            "title": "Modern Relativity", "author": "Einstein",
+            "category": "Science", "total_quantity": 2,
+        })
+        assert book_service.get_books(search="Old Physics") == []
+        assert [b["title"] for b in book_service.get_books(search="Relativity")] == ["Modern Relativity"]
+
+        book_service.delete_book(bid)
+        assert book_service.get_books(search="Relativity") == []
+
+        conn = database.get_connection()
+        conn.execute("INSERT INTO books_fts(books_fts) VALUES('integrity-check')")
+        conn.close()
+
 
 class TestBookImportBatch:
     def test_batch_import_counts(self, fresh_db):

@@ -48,6 +48,9 @@ def db_path():
 
     yield tmp_db
 
+    # Close cached connections before removing temp directory on Windows.
+    database.close_connections()
+
     # Restore original paths.
     config.DATA_DIR = orig_data_dir
     config.DATABASE_PATH = orig_db_path

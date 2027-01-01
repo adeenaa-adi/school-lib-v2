@@ -10,8 +10,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -20,6 +19,7 @@ from app import config, utils
 from services import ServiceError, book_service, issue_service, student_service
 from app.config import DEFAULT_SETTINGS
 from ui import theme
+from ui.table_helpers import DictTableModel
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,6 @@ class IssueBookPage(QWidget):
         self._book_debounce.setSingleShot(True)
         self._book_debounce.timeout.connect(self._reload_books)
         self._build_ui()
-        self.refresh()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -84,17 +83,28 @@ class IssueBookPage(QWidget):
         self.student_search.setPlaceholderText(
             "Search by student ID, name, class, or division"
         )
-        self.student_search.textChanged.connect(lambda: self._student_debounce.start(250))
+        self.student_search.textChanged.connect(lambda: self._student_debounce.start(80))
         v.addWidget(self.student_search)
 
-        self.student_table = QTableWidget(0, len(self.STUDENT_COLUMNS))
-        self.student_table.setHorizontalHeaderLabels(self.STUDENT_COLUMNS)
+        self.student_model = DictTableModel(
+            self.STUDENT_COLUMNS,
+            row_fn=lambda st: (
+                st.get("student_code") or "",
+                st.get("name") or "",
+                st.get("class_name") or "",
+                st.get("division") or "",
+            ),
+            align_center=False,
+            parent=self,
+        )
+        self.student_table = QTableView()
+        self.student_table.setModel(self.student_model)
         self.student_table.verticalHeader().setVisible(False)
-        self.student_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.student_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.student_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.student_table.setEditTriggers(QTableView.NoEditTriggers)
+        self.student_table.setSelectionBehavior(QTableView.SelectRows)
+        self.student_table.setSelectionMode(QTableView.SingleSelection)
         self.student_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.student_table.itemSelectionChanged.connect(self._on_student_selected)
+        self.student_table.selectionModel().selectionChanged.connect(self._on_student_selected)
         v.addWidget(self.student_table)
 
         self.student_card = QWidget()
@@ -128,17 +138,28 @@ class IssueBookPage(QWidget):
         self.book_search.setPlaceholderText(
             "Search by title, author, or category"
         )
-        self.book_search.textChanged.connect(lambda: self._book_debounce.start(250))
+        self.book_search.textChanged.connect(lambda: self._book_debounce.start(80))
         v.addWidget(self.book_search)
 
-        self.book_table = QTableWidget(0, len(self.BOOK_COLUMNS))
-        self.book_table.setHorizontalHeaderLabels(self.BOOK_COLUMNS)
+        self.book_model = DictTableModel(
+            self.BOOK_COLUMNS,
+            row_fn=lambda b: (
+                b.get("title") or "",
+                b.get("author") or "",
+                b.get("category") or "",
+                str(b.get("available_quantity", 0)),
+            ),
+            align_center=False,
+            parent=self,
+        )
+        self.book_table = QTableView()
+        self.book_table.setModel(self.book_model)
         self.book_table.verticalHeader().setVisible(False)
-        self.book_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.book_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.book_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.book_table.setEditTriggers(QTableView.NoEditTriggers)
+        self.book_table.setSelectionBehavior(QTableView.SelectRows)
+        self.book_table.setSelectionMode(QTableView.SingleSelection)
         self.book_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.book_table.itemSelectionChanged.connect(self._on_book_selected)
+        self.book_table.selectionModel().selectionChanged.connect(self._on_book_selected)
         v.addWidget(self.book_table)
 
         self.book_card = QWidget()
@@ -236,48 +257,35 @@ class IssueBookPage(QWidget):
 
     def _reload_students(self):
         try:
-            students = student_service.get_active_students(self.student_search.text())
+            students = student_service.get_active_students(
+                self.student_search.text(), limit=config.MAX_TABLE_ROWS
+            )
         except ServiceError:
             logger.exception("Failed to load students")
             return
         # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
         # with a model/view if browsing all rows at once is needed.
         self._students = students[:config.MAX_TABLE_ROWS]
-        self.student_table.setUpdatesEnabled(False)
-        self.student_table.setRowCount(len(self._students))
-        for r, st in enumerate(self._students):
-            self.student_table.setItem(r, 0, QTableWidgetItem(st.get("student_code") or ""))
-            self.student_table.setItem(r, 1, QTableWidgetItem(st.get("name") or ""))
-            self.student_table.setItem(r, 2, QTableWidgetItem(st.get("class_name") or ""))
-            self.student_table.setItem(r, 3, QTableWidgetItem(st.get("division") or ""))
-        self.student_table.setUpdatesEnabled(True)
-        self.student_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.student_model.set_rows(self._students)
 
     def _reload_books(self):
         try:
-            books = book_service.get_active_available_books(self.book_search.text())
+            books = book_service.get_active_available_books(
+                self.book_search.text(), limit=config.MAX_TABLE_ROWS
+            )
         except ServiceError:
             logger.exception("Failed to load books")
             return
         # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
         # with a model/view if browsing all rows at once is needed.
         self._books = books[:config.MAX_TABLE_ROWS]
-        self.book_table.setUpdatesEnabled(False)
-        self.book_table.setRowCount(len(self._books))
-        for r, b in enumerate(self._books):
-            self.book_table.setItem(r, 0, QTableWidgetItem(b.get("title") or ""))
-            self.book_table.setItem(r, 1, QTableWidgetItem(b.get("author") or ""))
-            self.book_table.setItem(r, 2, QTableWidgetItem(b.get("category") or ""))
-            self.book_table.setItem(
-                r, 3, QTableWidgetItem(str(b.get("available_quantity", 0)))
-            )
-        self.book_table.setUpdatesEnabled(True)
-        self.book_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.book_model.set_rows(self._books)
 
     # -- Selection handlers ------------------------------------------------
 
-    def _on_student_selected(self):
-        row = self.student_table.currentRow()
+    def _on_student_selected(self, *_args):
+        idx = self.student_table.currentIndex()
+        row = idx.row() if idx.isValid() else -1
         if row < 0 or row >= len(self._students):
             self.selected_student = None
             self.student_card.setVisible(False)
@@ -300,8 +308,9 @@ class IssueBookPage(QWidget):
         self.student_card.setVisible(True)
         self._update_issue_enabled()
 
-    def _on_book_selected(self):
-        row = self.book_table.currentRow()
+    def _on_book_selected(self, *_args):
+        idx = self.book_table.currentIndex()
+        row = idx.row() if idx.isValid() else -1
         if row < 0 or row >= len(self._books):
             self.selected_book = None
             self.book_card.setVisible(False)

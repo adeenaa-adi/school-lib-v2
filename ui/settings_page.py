@@ -33,7 +33,6 @@ class SettingsPage(QWidget):
         super().__init__()
         self.main_window = main_window
         self._build_ui()
-        self.refresh()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)

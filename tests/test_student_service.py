@@ -183,3 +183,31 @@ class TestStudentService:
         })
         updated = student_service.get_student(sample_student["id"])
         assert updated["division"] == "LOWERCASE"
+
+    def test_students_fts_search_update_and_delete_sync(self, fresh_db):
+        from app import database
+
+        sid = student_service.add_student({
+            "student_code": "ADM901",
+            "name": "Priya Sharma",
+            "class_name": "12",
+            "division": "B",
+        })
+        assert [s["name"] for s in student_service.get_students(search="iya")] == ["Priya Sharma"]
+        assert [s["name"] for s in student_service.get_students(search="901")] == ["Priya Sharma"]
+
+        student_service.update_student(sid, {
+            "student_code": "ADM902",
+            "name": "Priya Menon",
+            "class_name": "12",
+            "division": "A",
+        })
+        assert student_service.get_students(search="Sharma") == []
+        assert [s["name"] for s in student_service.get_students(search="Menon")] == ["Priya Menon"]
+
+        student_service.delete_student(sid)
+        assert student_service.get_students(search="Menon") == []
+
+        conn = database.get_connection()
+        conn.execute("INSERT INTO students_fts(students_fts) VALUES('integrity-check')")
+        conn.close()

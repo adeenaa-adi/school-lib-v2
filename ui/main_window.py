@@ -67,9 +67,6 @@ class MainWindow(QMainWindow):
         body_widget.setLayout(body)
         root.addWidget(body_widget, 1)
 
-        if hasattr(self, "settings") and hasattr(self.settings, "settings_updated"):
-            self.settings.settings_updated.connect(self.apply_updated_settings)
-
         self._select_page(0)
 
     # -- Top bar ------------------------------------------------------------
@@ -169,9 +166,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.stack = QStackedWidget()
-        self.pages = []
-
-        page_specs = [
+        self._page_specs = [
             ("dashboard", DashboardPage),
             ("books", BooksPage),
             ("students", StudentsPage),
@@ -180,23 +175,64 @@ class MainWindow(QMainWindow):
             ("reports", ReportsPage),
             ("settings", SettingsPage),
         ]
+        self._pages = [None] * len(self._page_specs)
+        for _ in self._page_specs:
+            self.stack.addWidget(QWidget())
 
-        for attr, page_cls in page_specs:
-            page = page_cls(self)
-            setattr(self, attr, page)
-            self.pages.append(page)
-
-        for page in self.pages:
-            self.stack.addWidget(page)
+        # Instantiate only Dashboard immediately; other pages load on first visit.
+        self._ensure_page(0)
         layout.addWidget(self.stack)
         return wrapper
 
+    @property
+    def pages(self):
+        return [self._ensure_page(i) for i in range(len(self._page_specs))]
+
+    def _ensure_page(self, index: int) -> QWidget:
+        page = self._pages[index]
+        if page is not None:
+            return page
+        attr, page_cls = self._page_specs[index]
+        page = page_cls(self)
+        if attr == "settings" and hasattr(page, "settings_updated"):
+            page.settings_updated.connect(self.apply_updated_settings)
+        old = self.stack.widget(index)
+        self.stack.insertWidget(index, page)
+        self.stack.removeWidget(old)
+        old.deleteLater()
+        self._pages[index] = page
+        return page
+
+    @property
+    def dashboard(self):
+        return self._ensure_page(0)
+
+    @property
+    def books(self):
+        return self._ensure_page(1)
+
+    @property
+    def students(self):
+        return self._ensure_page(2)
+
+    @property
+    def issue(self):
+        return self._ensure_page(3)
+
+    @property
+    def reports(self):
+        return self._ensure_page(5)
+
+    @property
+    def settings(self):
+        return self._ensure_page(6)
+
     def _select_page(self, index: int):
+        page = self._ensure_page(index)
         self.stack.setCurrentIndex(index)
         button = self.nav_group.button(index)
         if button:
             button.setChecked(True)
-        page = self.pages[index]
         if hasattr(page, "refresh"):
             page.refresh()
 
@@ -213,8 +249,9 @@ class MainWindow(QMainWindow):
         library_name = utils.get_setting("library_name", "School Library").strip()
         self.brand.setText(library_name or "School Library")
         due_days = int(utils.get_setting("default_due_days", 7))
-        if hasattr(self, "issue") and hasattr(self.issue, "set_default_due_days"):
-            self.issue.set_default_due_days(due_days)
+        issue_page = self._pages[3]
+        if issue_page is not None and hasattr(issue_page, "set_default_due_days"):
+            issue_page.set_default_due_days(due_days)
         self._refresh_top_bar()
         self._select_page(0)
 
@@ -233,8 +270,9 @@ class MainWindow(QMainWindow):
         if library_name:
             self.brand.setText(library_name)
 
-        if hasattr(self, "issue") and hasattr(self.issue, "set_default_due_days"):
-            self.issue.set_default_due_days(due_days)
+        issue_page = self._pages[3]
+        if issue_page is not None and hasattr(issue_page, "set_default_due_days"):
+            issue_page.set_default_due_days(due_days)
 
         backup_service.set_backup_folder(settings.get("backup_path", ""))
         excel_service.set_export_folder(settings.get("export_path", ""))

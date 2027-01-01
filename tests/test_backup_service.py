@@ -54,6 +54,8 @@ class TestBackup:
         assert count == 1
 
     def test_backup_without_db_raises(self, fresh_db):
+        from app import database
+        database.close_connections()
         os.remove(config.DATABASE_PATH)
         with pytest.raises(ServiceError, match="No database"):
             backup_service.backup_database()
@@ -219,7 +221,9 @@ class TestRestore:
 
     def test_after_restore_initialize_database_succeeds(self, fresh_db, sample_book):
         """Restore calls initialize_database; schema remains intact."""
+        from app import database
         backup_path = backup_service.backup_database()
+        database.close_connections()
         os.remove(config.DATABASE_PATH)
         backup_service.restore_database(backup_path)
         conn = sqlite3.connect(config.DATABASE_PATH)

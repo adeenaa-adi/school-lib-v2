@@ -134,9 +134,14 @@ def return_book(issue_id: int, return_date: str, remarks: str = None) -> None:
     utils.log_activity("BOOK_RETURNED", f"Issue id={issue_id} returned")
 
 
-def get_pending_returns(search: str = ""):
+def get_pending_returns(search: str = "", limit: int = None):
     """All ISSUED records with student/book details and overdue days."""
     like = utils.like_pattern(search) if search else "%"
+    params = [like, like, like]
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = " LIMIT ?"
+        params.append(int(limit))
     query = (
         "SELECT bi.id AS issue_id, s.id AS student_id, s.student_code, "
         "s.name AS student_name, b.id AS book_id, b.title AS book_title, "
@@ -147,10 +152,10 @@ def get_pending_returns(search: str = ""):
         "WHERE bi.status = 'ISSUED' AND "
         "(s.student_code LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\' "
         "OR b.title LIKE ? ESCAPE '\\') "
-        "ORDER BY bi.due_date IS NULL, bi.due_date ASC"
+        f"ORDER BY bi.due_date IS NULL, bi.due_date ASC{limit_sql}"
     )
     try:
-        rows = database.fetch_all(query, (like, like, like))
+        rows = database.fetch_all(query, tuple(params))
     except database.DatabaseError:
         raise ServiceError("Could not load pending returns.")
     today = utils.today_str()
@@ -176,7 +181,7 @@ def get_overdue_books(search: str = ""):
         "JOIN books b ON bi.book_id = b.id "
         "JOIN students s ON bi.student_id = s.id "
         "WHERE bi.status = 'ISSUED' AND bi.due_date IS NOT NULL "
-        "AND date(bi.due_date) < date(?) "
+        "AND bi.due_date < ? "
         "AND (s.student_code LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\' "
         "OR b.title LIKE ? ESCAPE '\\') "
         "ORDER BY bi.due_date ASC"

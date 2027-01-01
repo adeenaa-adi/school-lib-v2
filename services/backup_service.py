@@ -121,8 +121,9 @@ def restore_database(backup_path: str) -> str:
             )
             shutil.copy2(config.DATABASE_PATH, safety_path)
 
-    # 3) Replace the live database file atomically, then drop stale WAL
-    #    sidecars so they are not replayed onto the restored file.
+    # 3) Close cached connections, replace the live database file atomically,
+    #    then drop stale WAL sidecars so they are not replayed onto it.
+    database.close_connections()
     temp_path = config.DATABASE_PATH + ".restore-tmp"
     try:
         shutil.copy2(backup_path, temp_path)
@@ -145,6 +146,7 @@ def restore_database(backup_path: str) -> str:
     except database.DatabaseError as exc:
         # Try to roll back from the safety backup.
         if safety_path and os.path.exists(safety_path):
+            database.close_connections()
             rollback_tmp = config.DATABASE_PATH + ".rollback-tmp"
             try:
                 shutil.copy2(safety_path, rollback_tmp)

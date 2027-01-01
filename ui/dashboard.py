@@ -26,7 +26,6 @@ class DashboardPage(QWidget):
         super().__init__()
         self.main_window = main_window
         self._build_ui()
-        self.refresh()
 
     # -- UI construction ---------------------------------------------------
     def _build_ui(self):

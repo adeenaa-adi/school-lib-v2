@@ -266,6 +266,10 @@ class _MigrationTestBase:
         conn = sqlite3.connect(db_path)
         conn.execute("PRAGMA foreign_keys = ON")
         # Drop all tables to reset from whatever the fixture created.
+        database.close_connections()
+        conn.execute("DROP TABLE IF EXISTS books_fts")
+        conn.execute("DROP TABLE IF EXISTS students_fts")
+        conn.execute("DROP TABLE IF EXISTS library_stats")
         for t in ("book_issues", "activity_logs", "migration_audit",
                    "settings", "books", "students"):
             conn.execute(f"DROP TABLE IF EXISTS {t}")
@@ -317,22 +321,26 @@ class _MigrationTestBase:
 class TestMigrationPaths:
     """Verify the correct migration path runs for each starting version."""
 
-    def test_fresh_db_starts_directly_at_v5(self, db_path):
-        """Fresh database creates v5 schema directly, no migration code runs."""
+    def test_fresh_db_starts_directly_at_v7(self, db_path):
+        """Fresh database creates v7 schema directly with FTS5 and library_stats."""
         conn = database.get_connection()
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
         cols = {r[1] for r in conn.execute(
             "PRAGMA table_info(books)").fetchall()}
         assert "stock_no" in cols
-        assert "migration_audit" in {r[0] for r in conn.execute(
+        tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "migration_audit" in tables
+        assert "books_fts" in tables
+        assert "students_fts" in tables
+        assert "library_stats" in tables
         indexes = {r[1] for r in conn.execute("PRAGMA index_list(books)").fetchall()}
         assert "idx_books_book_key" in indexes
         conn.close()
 
     def test_v0_db_with_data_upgrades_instead_of_being_stamped_current(self, db_path):
         """A pre-versioning DB (user_version=0) must run migrations, not be
-        treated as fresh. Regression: it used to be stamped v5 with no
+        treated as fresh. Regression: it used to be stamped current with no
         book_key column, making every book lookup fail."""
         conn = _MigrationTestBase._make_db(db_path, user_version=0)
         conn.execute("INSERT INTO books (title, total_quantity, available_quantity, "
@@ -344,7 +352,7 @@ class TestMigrationPaths:
         database.initialize_database()
 
         conn = database.get_connection()
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
         cols = {r[1] for r in conn.execute("PRAGMA table_info(books)").fetchall()}
         assert {"book_key", "price", "stock_no"} <= cols
         row = conn.execute("SELECT title, total_quantity FROM books").fetchone()
@@ -353,7 +361,7 @@ class TestMigrationPaths:
         conn.close()
 
     def test_v1_db_runs_v1_to_v2_to_v3(self, db_path):
-        """A version-1 database runs v1→v2 then v2→v3 on initialize."""
+        """A version-1 database migrates all the way to current version."""
         conn = _MigrationTestBase._make_db(db_path, user_version=1)
         conn.execute("INSERT INTO books (title, total_quantity, available_quantity, "
                       "status, created_at, updated_at) "
@@ -364,7 +372,7 @@ class TestMigrationPaths:
         database.initialize_database()
 
         conn = database.get_connection()
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
         cols = {r[1] for r in conn.execute("PRAGMA table_info(books)").fetchall()}
         assert "stock_no" in cols
         conn.close()
@@ -427,14 +435,14 @@ class TestMigrationPaths:
         database.initialize_database()
 
         conn = database.get_connection()
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
         book = conn.execute(
             "SELECT available_quantity FROM books WHERE id=1").fetchone()
         assert book[0] == 9  # 10 - 1 active issue
         conn.close()
 
     def test_v3_db_runs_v3_to_v4_to_v5(self, db_path):
-        """A version-3 database runs v3→v4→v5 migrations."""
+        """A version-3 database runs v3→v4→v5→v6 migrations."""
         conn = _MigrationTestBase._make_db(db_path, user_version=0)
         conn.executescript("""
             ALTER TABLE books ADD COLUMN book_key TEXT;
@@ -457,7 +465,7 @@ class TestMigrationPaths:
         database.initialize_database()
 
         conn = database.get_connection()
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
         cols = {r[1] for r in conn.execute("PRAGMA table_info(books)").fetchall()}
         assert "stock_no" in cols
         # available_quantity should NOT have been corrected.
@@ -468,6 +476,88 @@ class TestMigrationPaths:
         count = conn.execute(
             "SELECT COUNT(*) FROM migration_audit").fetchone()[0]
         assert count == 0
+        conn.close()
+
+    def test_v5_db_migrates_to_v6_and_populates_fts(self, db_path):
+        """A v5 DB migrates to v6, builds books_fts, and indexes existing books."""
+        conn = _MigrationTestBase._make_db(db_path, user_version=0)
+        conn.executescript("""
+            ALTER TABLE books ADD COLUMN book_key TEXT;
+            ALTER TABLE books ADD COLUMN price REAL NOT NULL DEFAULT 0.0;
+            ALTER TABLE books ADD COLUMN stock_no TEXT;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_books_book_key
+                ON books(book_key) WHERE book_key IS NOT NULL;
+        """)
+        conn.execute("PRAGMA user_version = 5")
+        conn.execute(
+            "INSERT INTO books (title, author, category, book_key, "
+            "total_quantity, available_quantity, status, created_at, updated_at) "
+            "VALUES ('Quantum Mechanics', 'Griffiths', 'Physics', "
+            "'quantum mechanics|griffiths|physics', 4, 4, 'ACTIVE', 'now', 'now')"
+        )
+        conn.commit()
+        conn.close()
+
+        database.initialize_database()
+
+        conn = database.get_connection()
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
+        conn.execute("INSERT INTO books_fts(books_fts) VALUES('integrity-check')")
+        rows = conn.execute(
+            "SELECT b.title FROM books_fts f JOIN books b ON b.id = f.rowid "
+            "WHERE books_fts MATCH ?",
+            ('"Mechanics"',),
+        ).fetchall()
+        assert [r[0] for r in rows] == ["Quantum Mechanics"]
+        conn.close()
+
+    def test_v6_db_migrates_to_v7_stats_and_students_fts(self, db_path):
+        """A v6 DB migrates to v7, populates library_stats, and builds students_fts."""
+        conn = _MigrationTestBase._make_db(db_path, user_version=0)
+        conn.executescript("""
+            ALTER TABLE books ADD COLUMN book_key TEXT;
+            ALTER TABLE books ADD COLUMN price REAL NOT NULL DEFAULT 0.0;
+            ALTER TABLE books ADD COLUMN stock_no TEXT;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_books_book_key
+                ON books(book_key) WHERE book_key IS NOT NULL;
+        """)
+        database._setup_books_fts(conn, rebuild=False)
+        conn.execute("PRAGMA user_version = 6")
+        conn.execute(
+            "INSERT INTO books (title, author, category, book_key, "
+            "total_quantity, available_quantity, status, created_at, updated_at) "
+            "VALUES ('Linear Algebra', 'Strang', 'Math', "
+            "'linear algebra|strang|math', 5, 4, 'ACTIVE', 'now', 'now')"
+        )
+        conn.execute(
+            "INSERT INTO students (student_code, name, class_name, division, "
+            "status, created_at, updated_at) "
+            "VALUES ('STU777', 'Ananya Nair', '10', 'A', 'ACTIVE', 'now', 'now')"
+        )
+        conn.execute(
+            "INSERT INTO book_issues (book_id, student_id, issue_date, due_date, "
+            "status, created_at, updated_at) "
+            "VALUES (1, 1, '2026-07-01', '2026-07-08', 'ISSUED', 'now', 'now')"
+        )
+        conn.commit()
+        conn.close()
+
+        database.initialize_database()
+
+        conn = database.get_connection()
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        stats = conn.execute(
+            "SELECT total_books, available_books, total_students, issued_books "
+            "FROM library_stats WHERE id = 1"
+        ).fetchone()
+        assert tuple(stats) == (5, 4, 1, 1)
+        conn.execute("INSERT INTO students_fts(students_fts) VALUES('integrity-check')")
+        rows = conn.execute(
+            "SELECT s.name FROM students_fts f JOIN students s ON s.id = f.rowid "
+            "WHERE students_fts MATCH ?",
+            ('"Ananya"',),
+        ).fetchall()
+        assert [r[0] for r in rows] == ["Ananya Nair"]
         conn.close()
 
 

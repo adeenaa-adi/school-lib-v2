@@ -12,8 +12,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QSpinBox,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -21,6 +20,7 @@ from PySide6.QtWidgets import (
 from app import config
 from services import ServiceError, book_service, excel_service
 from ui import theme
+from ui.table_helpers import ActionButtonsDelegate, DictTableModel
 from ui.workers import run_worker
 
 
@@ -141,7 +141,6 @@ class BooksPage(QWidget):
         super().__init__()
         self.main_window = main_window
         self._build_ui()
-        self.refresh()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -177,7 +176,7 @@ class BooksPage(QWidget):
         )
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(250)
+        self._search_timer.setInterval(80)
         self._search_timer.timeout.connect(self.refresh)
         self.search_input.textChanged.connect(lambda _: self._search_timer.start())
         self.status_filter = QComboBox()
@@ -191,17 +190,47 @@ class BooksPage(QWidget):
         filters.addWidget(self.avail_filter, 1)
         layout.addLayout(filters)
 
-        # Table
-        self.table = QTableWidget(0, len(self.COLUMNS))
-        self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        # Virtualized Table
+        self.model = DictTableModel(
+            self.COLUMNS,
+            row_fn=lambda b: (
+                str(b["id"]),
+                b.get("title") or "",
+                b.get("author") or "",
+                b.get("category") or "",
+                str(b.get("total_quantity", 0)),
+                str(b.get("available_quantity", 0)),
+                b.get("stock_no") or "",
+                f"₹{float(b.get('price', 0)):.2f}",
+                "",
+            ),
+            sort_key_fn=self._sort_key,
+            parent=self,
+        )
+        self.table = QTableView()
+        self.table.setModel(self.model)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(64)
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.verticalHeader().setDefaultSectionSize(56)
+        self.table.setEditTriggers(QTableView.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
         self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(True)
+        self.actions_delegate = ActionButtonsDelegate(
+            [
+                ("edit", "Edit", "secondary", 72),
+                ("delete", "Delete", "danger", 82),
+            ],
+            parent=self.table,
+        )
+        self.actions_delegate.clicked.connect(self._on_action)
+        self.table.setItemDelegateForColumn(8, self.actions_delegate)
         header = self.table.horizontalHeader()
         header.setDefaultAlignment(Qt.AlignCenter)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
+        for col, width in ((0, 60), (2, 160), (3, 140), (4, 80),
+                           (5, 100), (6, 120), (7, 110), (8, 200)):
+            header.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.table.setColumnWidth(col, width)
         layout.addWidget(self.table)
 
         self.status_label = QLabel("")
@@ -223,83 +252,58 @@ class BooksPage(QWidget):
                 search=search,
                 status=status,
                 availability=availability,
+                limit=config.MAX_TABLE_ROWS + 1,
             )
         except ServiceError as exc:
             theme.show_error(self, str(exc))
             return
         # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
         # with a model/view if browsing all rows at once is needed.
+        has_more = len(books) > config.MAX_TABLE_ROWS
         shown = books[:config.MAX_TABLE_ROWS]
         self._populate(shown)
         if not books:
             self.status_label.setText(
                 "No books found. Click \"Add Book\" to add your first library book."
             )
-        elif len(shown) < len(books):
+        elif has_more:
             self.status_label.setText(
-                f"Showing first {len(shown)} of {len(books)} book(s). "
-                "Refine your search."
+                f"Showing first {len(shown)}+ book(s). Refine your search."
             )
         else:
-            self.status_label.setText(f"{len(books)} book(s) shown.")
-
-    def _populate(self, books):
-        self.table.setUpdatesEnabled(False)
-        self.table.setSortingEnabled(False)
-        self.table.setRowCount(len(books))
-        for r, book in enumerate(books):
-            self.table.setRowHeight(r, 64)
-            self.table.setItem(r, 0, self._centered_item(str(book["id"])))
-            self.table.setItem(r, 1, self._centered_item(book.get("title") or ""))
-            self.table.setItem(r, 2, self._centered_item(book.get("author") or ""))
-            self.table.setItem(r, 3, self._centered_item(book.get("category") or ""))
-            self.table.setItem(
-                r, 4, self._centered_item(str(book.get("total_quantity", 0)))
-            )
-            self.table.setItem(
-                r, 5, self._centered_item(str(book.get("available_quantity", 0)))
-            )
-            self.table.setItem(
-                r, 6, self._centered_item(book.get("stock_no") or "")
-            )
-            self.table.setItem(
-                r, 7, self._centered_item(f"₹{float(book.get('price', 0)):.2f}")
-            )
-            self.table.setCellWidget(r, 8, self._actions_cell(book))
-        self.table.setSortingEnabled(True)
-        self.table.setUpdatesEnabled(True)
-        h = self.table.horizontalHeader()
-        h.setSectionResizeMode(1, QHeaderView.Stretch)
-        for col, width in ((0, 60), (2, 160), (3, 140), (4, 80),
-                           (5, 100), (6, 120), (7, 110), (8, 200)):
-            h.setSectionResizeMode(col, QHeaderView.Fixed)
-            self.table.setColumnWidth(col, width)
+            self.status_label.setText(f"{len(shown)} book(s) shown.")
 
     @staticmethod
-    def _centered_item(text: str) -> QTableWidgetItem:
-        item = QTableWidgetItem(text)
-        item.setTextAlignment(Qt.AlignCenter)
-        return item
+    def _sort_key(book: dict, col: int):
+        if col == 0:
+            return int(book.get("id") or 0)
+        if col == 1:
+            return (book.get("title") or "").lower()
+        if col == 2:
+            return (book.get("author") or "").lower()
+        if col == 3:
+            return (book.get("category") or "").lower()
+        if col == 4:
+            return int(book.get("total_quantity") or 0)
+        if col == 5:
+            return int(book.get("available_quantity") or 0)
+        if col == 6:
+            return (book.get("stock_no") or "").lower()
+        if col == 7:
+            return float(book.get("price") or 0.0)
+        return 0
 
-    def _actions_cell(self, book) -> QWidget:
-        container = QWidget()
-        row = QHBoxLayout(container)
-        row.setContentsMargins(8, 8, 8, 8)
-        row.setSpacing(10)
-        row.setAlignment(Qt.AlignCenter)
+    def _populate(self, books):
+        self.model.set_rows(books)
 
-        edit = theme.make_button("Edit", "secondary")
-        edit.setMinimumHeight(38)
-        edit.setMinimumWidth(72)
-        edit.clicked.connect(lambda _=False, b=book: self._edit_book(b))
-        row.addWidget(edit)
-
-        delete = theme.make_button("Delete", "danger")
-        delete.setMinimumHeight(38)
-        delete.setMinimumWidth(90)
-        delete.clicked.connect(lambda _=False, b=book: self._delete_book(b))
-        row.addWidget(delete)
-        return container
+    def _on_action(self, action_key: str, row: int):
+        book = self.model.row_data(row)
+        if book is None:
+            return
+        if action_key == "edit":
+            self._edit_book(book)
+        elif action_key == "delete":
+            self._delete_book(book)
 
     # -- Actions -----------------------------------------------------------
     def _add_book(self):
@@ -346,12 +350,15 @@ class BooksPage(QWidget):
         )
         if not path:
             return
-        try:
-            summary = excel_service.import_books(path)
+
+        def on_ok(summary):
             theme.show_info(self, summary.as_text(), "Import Summary")
             self.main_window.refresh_all()
-        except ServiceError as exc:
-            theme.show_error(self, str(exc))
+
+        def on_err(msg):
+            theme.show_error(self, msg)
+
+        run_worker(self, excel_service.import_books, on_ok, on_err, path)
 
     def _export_excel(self):
         search, status, availability = self._current_filters()

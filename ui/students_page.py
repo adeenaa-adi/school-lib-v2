@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QSizePolicy,
+    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from app import config, utils
 from services import ServiceError, excel_service, student_service
 from ui import theme
+from ui.table_helpers import ActionButtonsDelegate, BadgeDelegate, DictTableModel
 from ui.workers import run_worker
 
 logger = logging.getLogger(__name__)
@@ -194,7 +195,6 @@ class StudentsPage(QWidget):
         super().__init__()
         self.main_window = main_window
         self._build_ui()
-        self.refresh()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -228,7 +228,7 @@ class StudentsPage(QWidget):
         )
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(250)
+        self._search_timer.setInterval(80)
         self._search_timer.timeout.connect(self.refresh)
         self.search_input.textChanged.connect(lambda _: self._search_timer.start())
         self.status_filter = QComboBox()
@@ -238,23 +238,45 @@ class StudentsPage(QWidget):
         filters.addWidget(self.status_filter, 1)
         layout.addLayout(filters)
 
-        self.table = QTableWidget(0, len(self.COLUMNS))
-        self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        self.model = DictTableModel(
+            self.COLUMNS,
+            row_fn=lambda st: (
+                st.get("student_code") or "",
+                st.get("name") or "",
+                st.get("class_name") or "",
+                st.get("division") or "",
+                st.get("status") or "",
+                "",
+            ),
+            sort_key_fn=self._sort_key,
+            parent=self,
+        )
+        self.table = QTableView()
+        self.table.setModel(self.model)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(64)
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.verticalHeader().setDefaultSectionSize(56)
+        self.table.setEditTriggers(QTableView.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
         self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(True)
+        self.badge_delegate = BadgeDelegate(self.table)
+        self.table.setItemDelegateForColumn(4, self.badge_delegate)
+        self.actions_delegate = ActionButtonsDelegate(
+            [
+                ("edit", "Edit", "secondary", 64),
+                ("history", "History", "secondary", 78),
+                ("delete", "Delete", "danger", 80),
+            ],
+            parent=self.table,
+        )
+        self.actions_delegate.clicked.connect(self._on_action)
+        self.table.setItemDelegateForColumn(5, self.actions_delegate)
         header = self.table.horizontalHeader()
         header.setDefaultAlignment(Qt.AlignCenter)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.Fixed)
-        header.setSectionResizeMode(5, QHeaderView.Fixed)
-        self.table.setColumnWidth(0, 150)
-        self.table.setColumnWidth(2, 120)
-        self.table.setColumnWidth(3, 100)
-        self.table.setColumnWidth(4, 130)
-        self.table.setColumnWidth(5, 300)
+        for col, width in ((0, 150), (2, 120), (3, 100), (4, 130), (5, 280)):
+            header.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.table.setColumnWidth(col, width)
         layout.addWidget(self.table)
 
         self.status_label = QLabel("")
@@ -266,80 +288,49 @@ class StudentsPage(QWidget):
         status = status_map.get(self.status_filter.currentText())
         try:
             students = student_service.get_students(
-                search=self.search_input.text(), status=status
+                search=self.search_input.text(),
+                status=status,
+                limit=config.MAX_TABLE_ROWS + 1,
             )
         except ServiceError as exc:
             theme.show_error(self, str(exc))
             return
         # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
         # with a model/view if browsing all rows at once is needed.
+        has_more = len(students) > config.MAX_TABLE_ROWS
         shown = students[:config.MAX_TABLE_ROWS]
         self._populate(shown)
         if not students:
             self.status_label.setText(
                 "No students added yet. Click \"Add Student\" to register a student."
             )
-        elif len(shown) < len(students):
+        elif has_more:
             self.status_label.setText(
-                f"Showing first {len(shown)} of {len(students)} student(s). "
-                "Refine your search."
+                f"Showing first {len(shown)}+ student(s). Refine your search."
             )
         else:
-            self.status_label.setText(f"{len(students)} student(s) shown.")
-
-    def _populate(self, students):
-        self.table.setUpdatesEnabled(False)
-        self.table.setSortingEnabled(False)
-        self.table.setRowCount(len(students))
-        for r, st in enumerate(students):
-            self.table.setRowHeight(r, 64)
-            self.table.setItem(r, 0, self._centered_item(st.get("student_code") or ""))
-            self.table.setItem(r, 1, self._centered_item(st.get("name") or ""))
-            self.table.setItem(r, 2, self._centered_item(st.get("class_name") or ""))
-            self.table.setItem(r, 3, self._centered_item(st.get("division") or ""))
-            self.table.setCellWidget(r, 4, theme.badge_in_cell(st.get("status", "")))
-            self.table.setCellWidget(r, 5, self._actions_cell(st))
-        self.table.setSortingEnabled(True)
-        self.table.setUpdatesEnabled(True)
-        self._fix_column_widths()
-
-    def _fix_column_widths(self):
-        self.table.setColumnWidth(4, 130)
-        self.table.setColumnWidth(5, 300)
+            self.status_label.setText(f"{len(shown)} student(s) shown.")
 
     @staticmethod
-    def _centered_item(text: str) -> QTableWidgetItem:
-        item = QTableWidgetItem(text)
-        item.setTextAlignment(Qt.AlignCenter)
-        return item
+    def _sort_key(st: dict, col: int):
+        keys = ("student_code", "name", "class_name", "division", "status")
+        if col < len(keys):
+            return (st.get(keys[col]) or "").lower()
+        return ""
 
-    def _actions_cell(self, student) -> QWidget:
-        container = QWidget()
-        container.setMinimumWidth(250)
-        container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        row = QHBoxLayout(container)
-        row.setContentsMargins(8, 8, 8, 8)
-        row.setSpacing(10)
-        row.setAlignment(Qt.AlignCenter)
+    def _populate(self, students):
+        self.model.set_rows(students)
 
-        edit = theme.make_button("Edit", "secondary")
-        edit.setMinimumWidth(65)
-        edit.setMinimumHeight(38)
-        edit.clicked.connect(lambda _=False, s=student: self._edit_student(s))
-        row.addWidget(edit)
-
-        history = theme.make_button("History", "secondary")
-        history.setMinimumWidth(85)
-        history.setMinimumHeight(38)
-        history.clicked.connect(lambda _=False, s=student: self._view_history(s))
-        row.addWidget(history)
-
-        delete = theme.make_button("Delete", "danger")
-        delete.setMinimumWidth(90)
-        delete.setMinimumHeight(38)
-        delete.clicked.connect(lambda _=False, s=student: self._delete_student(s))
-        row.addWidget(delete)
-        return container
+    def _on_action(self, action_key: str, row: int):
+        student = self.model.row_data(row)
+        if student is None:
+            return
+        if action_key == "edit":
+            self._edit_student(student)
+        elif action_key == "history":
+            self._view_history(student)
+        elif action_key == "delete":
+            self._delete_student(student)
 
     # -- Actions -----------------------------------------------------------
     def _add_student(self):
@@ -389,12 +380,15 @@ class StudentsPage(QWidget):
         )
         if not path:
             return
-        try:
-            summary = excel_service.import_students(path)
+
+        def on_ok(summary):
             theme.show_info(self, summary.as_text(), "Import Summary")
             self.main_window.refresh_all()
-        except ServiceError as exc:
-            theme.show_error(self, str(exc))
+
+        def on_err(msg):
+            theme.show_error(self, msg)
+
+        run_worker(self, excel_service.import_students, on_ok, on_err, path)
 
     def _export_excel(self):
         status_map = {"Active": "ACTIVE", "Inactive": "INACTIVE"}

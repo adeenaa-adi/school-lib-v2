@@ -11,8 +11,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -20,6 +19,7 @@ from PySide6.QtWidgets import (
 from app import config, utils
 from services import ServiceError, excel_service, report_service, student_service
 from ui import theme
+from ui.table_helpers import DictTableModel
 from ui.workers import run_worker
 
 logger = logging.getLogger(__name__)
@@ -76,7 +76,7 @@ class ReportsPage(QWidget):
         self._last_date = QDate.currentDate()
         self._student_search_timer = QTimer(self)
         self._student_search_timer.setSingleShot(True)
-        self._student_search_timer.setInterval(250)
+        self._student_search_timer.setInterval(80)
         self._student_search_timer.timeout.connect(self._search_students)
         self._build_ui()
 
@@ -131,10 +131,17 @@ class ReportsPage(QWidget):
         row2.addWidget(self.export_btn)
         layout.addLayout(row2)
 
-        self.table = QTableWidget(0, 0)
+        self.report_model = DictTableModel(
+            [],
+            row_fn=lambda row: list(row.values()),
+            align_center=False,
+            parent=self,
+        )
+        self.table = QTableView()
+        self.table.setModel(self.report_model)
         self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableView.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
         self.table.setAlternatingRowColors(True)
         layout.addWidget(self.table, 1)
 
@@ -151,15 +158,25 @@ class ReportsPage(QWidget):
             lambda _: self._student_search_timer.start()
         )
         sel_layout.addWidget(self.student_search_input)
-        self.student_table = QTableWidget(0, 3)
-        self.student_table.setHorizontalHeaderLabels(["Student ID", "Name", "Class"])
+        self.student_model = DictTableModel(
+            ["Student ID", "Name", "Class"],
+            row_fn=lambda st: (
+                st.get("student_code") or "",
+                st.get("name") or "",
+                f"{st.get('class_name') or ''} {st.get('division') or ''}".strip(),
+            ),
+            align_center=False,
+            parent=self,
+        )
+        self.student_table = QTableView()
+        self.student_table.setModel(self.student_model)
         self.student_table.verticalHeader().setVisible(False)
-        self.student_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.student_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.student_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.student_table.setEditTriggers(QTableView.NoEditTriggers)
+        self.student_table.setSelectionBehavior(QTableView.SelectRows)
+        self.student_table.setSelectionMode(QTableView.SingleSelection)
         self.student_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.student_table.setMaximumHeight(180)
-        self.student_table.itemSelectionChanged.connect(self._on_student_selected)
+        self.student_table.selectionModel().selectionChanged.connect(self._on_student_selected)
         sel_layout.addWidget(self.student_table)
         self.student_selector.setVisible(False)
         layout.addWidget(self.student_selector)
@@ -253,27 +270,20 @@ class ReportsPage(QWidget):
     def _search_students(self):
         text = self.student_search_input.text()
         try:
-            students = student_service.get_students(search=text)
+            students = student_service.get_students(
+                search=text, limit=config.MAX_TABLE_ROWS
+            )
         except ServiceError as exc:
             theme.show_error(self, str(exc))
             return
         # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
         # with a model/view if browsing all rows at once is needed.
         self._student_rows = students[:config.MAX_TABLE_ROWS]
-        self.student_table.setUpdatesEnabled(False)
-        self.student_table.setRowCount(len(self._student_rows))
-        for r, st in enumerate(self._student_rows):
-            self.student_table.setItem(r, 0, QTableWidgetItem(st.get("student_code") or ""))
-            self.student_table.setItem(r, 1, QTableWidgetItem(st.get("name") or ""))
-            cls = st.get("class_name") or ""
-            div = st.get("division") or ""
-            cls_display = f"{cls} {div}".strip()
-            self.student_table.setItem(r, 2, QTableWidgetItem(cls_display))
-        self.student_table.setUpdatesEnabled(True)
-        self.student_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.student_model.set_rows(self._student_rows)
 
-    def _on_student_selected(self):
-        row = self.student_table.currentRow()
+    def _on_student_selected(self, *_args):
+        idx = self.student_table.currentIndex()
+        row = idx.row() if idx.isValid() else -1
         if row < 0 or row >= len(self._student_rows):
             return
         student = self._student_rows[row]
@@ -297,32 +307,21 @@ class ReportsPage(QWidget):
             self.status_label.setText(f"{total} record(s) for {name}.")
 
     def _clear_student_table(self):
-        self.student_table.setRowCount(0)
+        self.student_model.set_rows([])
         self._student_rows = []
 
     def _clear_main_table(self):
-        self.table.setRowCount(0)
-        self.table.setColumnCount(0)
+        self.report_model.set_headers([])
+        self.report_model.set_rows([])
         self._columns = []
         self._rows = []
 
     def _render(self, columns, rows):
-        self.table.clear()
-        self.table.setColumnCount(len(columns))
-        self.table.setHorizontalHeaderLabels(columns)
-        self.table.setRowCount(0)
         # shortcut: cap rendered rows at MAX_TABLE_ROWS to stay responsive;
         # export still uses the full self._rows list.
         shown = rows[:config.MAX_TABLE_ROWS]
-        for row in shown:
-            values = list(row.values())
-            r = self.table.rowCount()
-            self.table.insertRow(r)
-            for col in range(len(columns)):
-                value = values[col] if col < len(values) else ""
-                if value is None:
-                    value = ""
-                self.table.setItem(r, col, QTableWidgetItem(str(value)))
+        self.report_model.set_headers(columns)
+        self.report_model.set_rows(shown)
         for col in range(len(columns)):
             self.table.setColumnWidth(col, 150)
         if columns:

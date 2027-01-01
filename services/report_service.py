@@ -6,7 +6,6 @@ generically and the Excel service exports them the same way.
 """
 
 import logging
-import sqlite3
 
 from app import database, utils
 from services import ServiceError, issue_service, student_service
@@ -19,39 +18,35 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 def dashboard_summary() -> dict:
     """Return all headline numbers for the dashboard cards."""
-    conn = None
     try:
-        conn = database.get_connection()
-        book_row = conn.execute(
-            "SELECT COALESCE(SUM(total_quantity), 0), "
-            "COALESCE(SUM(available_quantity), 0) "
-            "FROM books WHERE status = 'ACTIVE'"
-        ).fetchone()
-        student_count = conn.execute(
-            "SELECT COUNT(*) FROM students WHERE status = 'ACTIVE'"
-        ).fetchone()[0]
-        issue_row = conn.execute(
-            "SELECT COUNT(*), "
-            "COALESCE(SUM(CASE WHEN due_date IS NOT NULL "
-            "AND date(due_date) < date(?) THEN 1 ELSE 0 END), 0) "
-            "FROM book_issues WHERE status = 'ISSUED'",
+        stats = database.fetch_one(
+            "SELECT total_books, available_books, total_students, issued_books "
+            "FROM library_stats WHERE id = 1"
+        )
+        if stats is None:
+            total_books = available_books = total_students = issued_books = 0
+        else:
+            total_books = int(stats["total_books"])
+            available_books = int(stats["available_books"])
+            total_students = int(stats["total_students"])
+            issued_books = int(stats["issued_books"])
+        overdue_books = int(database.fetch_value(
+            "SELECT COUNT(*) FROM book_issues "
+            "WHERE status = 'ISSUED' AND due_date IS NOT NULL AND due_date < ?",
             (utils.today_str(),),
-        ).fetchone()
-        issued_books = int(issue_row[0])
+            default=0,
+        ))
         return {
-            "total_books": int(book_row[0]),
-            "available_books": int(book_row[1]),
+            "total_books": total_books,
+            "available_books": available_books,
             "issued_books": issued_books,
-            "total_students": int(student_count),
+            "total_students": total_students,
             "pending_returns": issued_books,
-            "overdue_books": int(issue_row[1]),
+            "overdue_books": overdue_books,
         }
-    except (sqlite3.Error, database.DatabaseError):
+    except database.DatabaseError:
         logger.exception("dashboard_summary failed")
         raise ServiceError("Unable to load dashboard summary.")
-    finally:
-        if conn is not None:
-            conn.close()
 
 
 def recent_issues(limit: int = 8):
@@ -92,15 +87,25 @@ def recent_returns(limit: int = 8):
 # ---------------------------------------------------------------------------
 def report_all_books(search: str = ""):
     try:
-        like = utils.like_pattern(search) if search else "%"
-        rows = database.fetch_all(
-            "SELECT id, title, author, category, "
-            "total_quantity, available_quantity, status FROM books "
-            "WHERE (title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' "
-            "OR category LIKE ? ESCAPE '\\') "
-            "ORDER BY title ASC",
-            (like, like, like),
-        )
+        term = (search or "").strip()
+        if len(term) >= 3:
+            rows = database.fetch_all(
+                "SELECT b.id, b.title, b.author, b.category, "
+                "b.total_quantity, b.available_quantity, b.status "
+                "FROM books_fts f JOIN books b ON b.id = f.rowid "
+                "WHERE books_fts MATCH ? ORDER BY b.title ASC",
+                (utils.fts_phrase(term),),
+            )
+        else:
+            like = utils.like_pattern(term) if term else "%"
+            rows = database.fetch_all(
+                "SELECT id, title, author, category, "
+                "total_quantity, available_quantity, status FROM books "
+                "WHERE (title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' "
+                "OR category LIKE ? ESCAPE '\\') "
+                "ORDER BY title ASC",
+                (like, like, like),
+            )
         columns = ["ID", "Title", "Author", "Category",
                    "Total Qty", "Available Qty", "Status"]
         return columns, [dict(r) for r in rows]
@@ -111,14 +116,24 @@ def report_all_books(search: str = ""):
 
 def report_available_books(search: str = ""):
     try:
-        like = utils.like_pattern(search) if search else "%"
-        rows = database.fetch_all(
-            "SELECT id, title, author, category, available_quantity "
-            "FROM books WHERE status = 'ACTIVE' AND available_quantity > 0 "
-            "AND (title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' "
-            "OR category LIKE ? ESCAPE '\\') ORDER BY title ASC",
-            (like, like, like),
-        )
+        term = (search or "").strip()
+        if len(term) >= 3:
+            rows = database.fetch_all(
+                "SELECT b.id, b.title, b.author, b.category, b.available_quantity "
+                "FROM books_fts f JOIN books b ON b.id = f.rowid "
+                "WHERE books_fts MATCH ? AND b.status = 'ACTIVE' "
+                "AND b.available_quantity > 0 ORDER BY b.title ASC",
+                (utils.fts_phrase(term),),
+            )
+        else:
+            like = utils.like_pattern(term) if term else "%"
+            rows = database.fetch_all(
+                "SELECT id, title, author, category, available_quantity "
+                "FROM books WHERE status = 'ACTIVE' AND available_quantity > 0 "
+                "AND (title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' "
+                "OR category LIKE ? ESCAPE '\\') ORDER BY title ASC",
+                (like, like, like),
+            )
         columns = ["ID", "Title", "Author", "Category", "Available Qty"]
         return columns, [dict(r) for r in rows]
     except database.DatabaseError:
@@ -238,10 +253,10 @@ def _issue_report(status, search="", date_from=None, date_to=None):
         ]
         params = [status, like, like, like]
         if date_from:
-            clauses.append(f"date(bi.{date_col}) >= date(?)")
+            clauses.append(f"bi.{date_col} >= ?")
             params.append(date_from)
         if date_to:
-            clauses.append(f"date(bi.{date_col}) <= date(?)")
+            clauses.append(f"bi.{date_col} <= ?")
             params.append(date_to)
         where = " AND ".join(clauses)
         rows = database.fetch_all(
@@ -267,10 +282,10 @@ def _date_report(date_field, date_from, date_to, only_returned=False):
         if only_returned:
             clauses.append("bi.status = 'RETURNED'")
         if date_from:
-            clauses.append(f"date(bi.{date_field}) >= date(?)")
+            clauses.append(f"bi.{date_field} >= ?")
             params.append(date_from)
         if date_to:
-            clauses.append(f"date(bi.{date_field}) <= date(?)")
+            clauses.append(f"bi.{date_field} <= ?")
             params.append(date_to)
         where = " AND ".join(clauses)
         rows = database.fetch_all(

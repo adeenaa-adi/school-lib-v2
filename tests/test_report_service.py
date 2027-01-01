@@ -158,3 +158,40 @@ class TestReportService:
         assert rows[0]["id"] == b2
         assert rows[0]["issue_count"] == 2
         assert rows[1]["issue_count"] == 0
+
+    def test_library_stats_tracks_all_mutations(self, fresh_db):
+        from services.book_service import add_book, delete_book, update_book
+        from services.issue_service import issue_book, return_book
+        from services.student_service import add_student, delete_student, update_student
+
+        b1 = add_book({"title": "Book One", "total_quantity": 5})
+        s1 = add_student({"student_code": "ST1", "name": "Alice"})
+        assert report_service.dashboard_summary()["total_books"] == 5
+        assert report_service.dashboard_summary()["available_books"] == 5
+        assert report_service.dashboard_summary()["total_students"] == 1
+        assert report_service.dashboard_summary()["issued_books"] == 0
+
+        issue_id = issue_book(s1, b1, "2026-07-01", "2026-07-08")
+        summary = report_service.dashboard_summary()
+        assert summary["available_books"] == 4
+        assert summary["issued_books"] == 1
+
+        return_book(issue_id, "2026-07-03")
+        summary = report_service.dashboard_summary()
+        assert summary["available_books"] == 5
+        assert summary["issued_books"] == 0
+
+        update_book(b1, {"title": "Book One", "total_quantity": 5, "status": "INACTIVE"})
+        update_student(s1, {"student_code": "ST1", "name": "Alice", "status": "INACTIVE"})
+        summary = report_service.dashboard_summary()
+        assert summary["total_books"] == 0
+        assert summary["available_books"] == 0
+        assert summary["total_students"] == 0
+
+        update_book(b1, {"title": "Book One", "total_quantity": 5, "status": "ACTIVE"})
+        update_student(s1, {"student_code": "ST1", "name": "Alice", "status": "ACTIVE"})
+        delete_book(b1)
+        delete_student(s1)
+        summary = report_service.dashboard_summary()
+        assert summary["total_books"] == 0
+        assert summary["total_students"] == 0

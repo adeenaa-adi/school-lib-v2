@@ -3,7 +3,6 @@
 import logging
 
 from PySide6.QtCore import QDate, QTimer, Qt
-from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QDateEdit,
     QFrame,
@@ -11,8 +10,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -20,6 +18,7 @@ from PySide6.QtWidgets import (
 from app import config, utils
 from services import ServiceError, issue_service
 from ui import theme
+from ui.table_helpers import ActionButtonsDelegate, BadgeDelegate, DictTableModel
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +36,8 @@ class ReturnBookPage(QWidget):
         self.main_window = main_window
         self.selected_issue = None
         self._last_date = QDate.currentDate()
+        self._rows = []
         self._build_ui()
-        self.refresh()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -56,19 +55,44 @@ class ReturnBookPage(QWidget):
         self.search_input.setPlaceholderText("Search by Student ID, Student Name, or Book Title")
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(250)
+        self._search_timer.setInterval(80)
         self._search_timer.timeout.connect(self.refresh)
         self.search_input.textChanged.connect(lambda _: self._search_timer.start())
         layout.addWidget(self.search_input)
 
-        self.table = QTableWidget(0, len(self.COLUMNS))
-        self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        self.model = DictTableModel(
+            self.COLUMNS,
+            row_fn=lambda rec: (
+                str(rec.get("issue_id")),
+                rec.get("student_code") or "",
+                rec.get("student_name") or "",
+                rec.get("book_title") or "",
+                utils.format_display_date(rec.get("issue_date")),
+                utils.format_display_date(rec.get("due_date")),
+                str(rec.get("overdue_days", 0)) if rec.get("overdue_days", 0) else "-",
+                "OVERDUE" if rec.get("overdue_days", 0) > 0 else "ISSUED",
+                "",
+            ),
+            bg_fn=lambda rec, col: "#FEF2F2" if col < 7 and rec.get("overdue_days", 0) > 0 else None,
+            fg_fn=lambda rec, col: "#991B1B" if col == 6 and rec.get("overdue_days", 0) > 0 else None,
+            parent=self,
+        )
+        self.table = QTableView()
+        self.table.setModel(self.model)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(64)
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.verticalHeader().setDefaultSectionSize(56)
+        self.table.setEditTriggers(QTableView.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
+        self.table.setSelectionMode(QTableView.SingleSelection)
         self.table.setAlternatingRowColors(True)
+        self.badge_delegate = BadgeDelegate(self.table)
+        self.table.setItemDelegateForColumn(7, self.badge_delegate)
+        self.actions_delegate = ActionButtonsDelegate(
+            [("return", "Return", "primary", 100)],
+            parent=self.table,
+        )
+        self.actions_delegate.clicked.connect(self._on_action)
+        self.table.setItemDelegateForColumn(8, self.actions_delegate)
         header = self.table.horizontalHeader()
         header.setDefaultAlignment(Qt.AlignCenter)
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -82,10 +106,10 @@ class ReturnBookPage(QWidget):
         header.setSectionResizeMode(8, QHeaderView.Fixed)
         self.table.setColumnWidth(1, 140)
         self.table.setColumnWidth(2, 180)
-        self.table.setColumnWidth(6, 140)
+        self.table.setColumnWidth(6, 120)
         self.table.setColumnWidth(7, 130)
-        self.table.setColumnWidth(8, 150)
-        self.table.itemSelectionChanged.connect(self._on_selected)
+        self.table.setColumnWidth(8, 140)
+        self.table.selectionModel().selectionChanged.connect(self._on_selected)
         layout.addWidget(self.table, 1)
 
         self.status_label = QLabel("")
@@ -175,87 +199,42 @@ class ReturnBookPage(QWidget):
         self.return_button.setEnabled(False)
         self._clear_detail()
         try:
-            rows = issue_service.get_pending_returns(self.search_input.text())
+            rows = issue_service.get_pending_returns(
+                self.search_input.text(), limit=config.MAX_TABLE_ROWS + 1
+            )
         except ServiceError:
             logger.exception("Failed to load pending returns")
             return
         # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
         # with a model/view if browsing all rows at once is needed.
+        has_more = len(rows) > config.MAX_TABLE_ROWS
         self._rows = rows[:config.MAX_TABLE_ROWS]
-        self.table.setRowCount(0)
-        for rec in self._rows:
-            r = self.table.rowCount()
-            self.table.insertRow(r)
-            self.table.setRowHeight(r, 64)
-            overdue = rec.get("overdue_days", 0)
-            values = [
-                str(rec.get("issue_id")),
-                rec.get("student_code") or "",
-                rec.get("student_name") or "",
-                rec.get("book_title") or "",
-                utils.format_display_date(rec.get("issue_date")),
-                utils.format_display_date(rec.get("due_date")),
-                str(overdue) if overdue else "-",
-            ]
-            for col, value in enumerate(values):
-                item = self._centered_item(value)
-                if col == 6 and overdue > 0:
-                    item.setForeground(QColor("#991B1B"))
-                self.table.setItem(r, col, item)
-            badge = "OVERDUE" if overdue > 0 else "ISSUED"
-            self.table.setCellWidget(r, 7, theme.badge_in_cell(badge))
-            self.table.setCellWidget(r, 8, self._return_action_cell(rec))
-            if overdue > 0:
-                for col in range(7):
-                    cell = self.table.item(r, col)
-                    if cell:
-                        cell.setBackground(QColor("#FEF2F2"))
-        self._fix_column_widths()
+        self.model.set_rows(self._rows)
         if not rows:
             self.status_label.setText(
                 "No pending returns. All issued books are returned."
             )
-        elif len(self._rows) < len(rows):
+        elif has_more:
             self.status_label.setText(
-                f"Showing first {len(self._rows)} of {len(rows)} pending "
-                "return(s). Refine your search."
+                f"Showing first {len(self._rows)}+ pending return(s). "
+                "Refine your search."
             )
         else:
             self.status_label.setText(f"{len(rows)} pending return(s).")
 
-    def _fix_column_widths(self):
-        h = self.table.horizontalHeader()
-        h.setSectionResizeMode(3, QHeaderView.Stretch)
-        fixed = ((1, 140), (2, 180), (6, 140), (7, 130), (8, 150))
-        for col, width in fixed:
-            h.setSectionResizeMode(col, QHeaderView.Fixed)
-            if h.sectionSize(col) < width:
-                self.table.setColumnWidth(col, width)
-
-    @staticmethod
-    def _centered_item(text: str) -> QTableWidgetItem:
-        item = QTableWidgetItem(text)
-        item.setTextAlignment(Qt.AlignCenter)
-        return item
-
-    def _return_action_cell(self, rec) -> QWidget:
-        container = QWidget()
-        row = QHBoxLayout(container)
-        row.setContentsMargins(8, 8, 8, 8)
-        row.setAlignment(Qt.AlignCenter)
-        btn = theme.make_button("Return", "primary")
-        btn.setMinimumHeight(38)
-        btn.setMinimumWidth(100)
-        btn.clicked.connect(lambda _=False, r=rec: self._return_record(r))
-        row.addWidget(btn)
-        return container
+    def _on_action(self, action_key: str, row: int):
+        if action_key == "return":
+            rec = self.model.row_data(row)
+            if rec is not None:
+                self._return_record(rec)
 
     def _return_record(self, rec):
         self.selected_issue = rec
         self._return()
 
-    def _on_selected(self):
-        row = self.table.currentRow()
+    def _on_selected(self, *_args):
+        idx = self.table.currentIndex()
+        row = idx.row() if idx.isValid() else -1
         if row < 0 or row >= len(self._rows):
             self.selected_issue = None
             self.return_button.setEnabled(False)

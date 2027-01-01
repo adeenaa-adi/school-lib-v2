@@ -146,6 +146,11 @@ def like_pattern(text: str) -> str:
     return f"%{escaped}%"
 
 
+def fts_phrase(text: str) -> str:
+    """Quote user input as a literal FTS5 phrase (safe with operators/punctuation)."""
+    return '"' + str(text or "").strip().replace('"', '""') + '"'
+
+
 def row_to_dict(row):
     """Convert a sqlite3.Row (or None) to a plain dict.
 

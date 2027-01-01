@@ -144,7 +144,7 @@ def global_stylesheet() -> str:
     QPushButton#secondaryButton:hover {{ background: #F3F4F6; }}
 
     /* Tables */
-    QTableWidget {{
+    QTableWidget, QTableView {{
         background: {c['surface']};
         border: 1px solid {c['border']};
         border-radius: 10px;
@@ -166,7 +166,7 @@ def global_stylesheet() -> str:
     QHeaderView::section:last {{
         border-right: none;
     }}
-    QTableWidget::item {{
+    QTableWidget::item, QTableView::item {{
         padding: 10px 12px;
         min-height: 28px;
         border: none;

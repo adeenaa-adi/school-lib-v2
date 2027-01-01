@@ -7,13 +7,14 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
 from app import config, database
 from ui.main_window import MainWindow
 from ui.theme import global_stylesheet, show_error
+from ui.workers import Worker
 
 
 def _setup_logging() -> str:
@@ -91,7 +92,6 @@ if __name__ == "__main__":
 
     try:
         database.initialize_database()
-        database.check_integrity()
         logging.info("Database ready at %s", config.DATABASE_PATH)
     except Exception as exc:
         logging.critical("Database initialisation failed", exc_info=True)
@@ -132,6 +132,13 @@ if __name__ == "__main__":
     app.processEvents()
     window.show()
     splash.close()
+
+    # Run a fast integrity check in the background so startup stays instant.
+    integrity_worker = Worker(database.quick_check)
+    integrity_worker.signals.error.connect(
+        lambda msg: show_error(window, f"Database check warning:\n\n{msg}", "Database Warning")
+    )
+    QThreadPool.globalInstance().start(integrity_worker)
 
     logging.info("Application started successfully")
     sys.exit(app.exec())

@@ -4,40 +4,65 @@ from app import config, database, utils, validators
 from services import ServiceError
 
 
-def get_books(search: str = "", status: str = None, availability: str = None):
+def get_books(search: str = "", status: str = None, availability: str = None,
+              limit: int = None):
     """Return books matching the given search text and filters.
 
-    - ``search`` matches title/author/category (case-insensitive).
+    - ``search`` matches title/author/category (case-insensitive). Uses the
+      FTS5 trigram index for queries of 3+ characters and LIKE for 1–2 chars.
     - ``status`` filters ACTIVE/INACTIVE (None = all).
     - ``availability`` may be 'available' or 'issued' (issued = some copies out).
+    - ``limit`` caps rows returned from SQL (useful for UI tables on large DBs).
     """
+    term = (search or "").strip()
     clauses = []
     params = []
 
-    if search and search.strip():
-        like = utils.like_pattern(search)
-        clauses.append(
-            "(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' "
-            "OR category LIKE ? ESCAPE '\\')"
-        )
-        params.extend([like, like, like])
-
     if status in (config.STATUS_ACTIVE, config.STATUS_INACTIVE):
-        clauses.append("status = ?")
+        clauses.append("b.status = ?")
         params.append(status)
 
     if availability == "available":
-        clauses.append("available_quantity > 0")
+        clauses.append("b.available_quantity > 0")
     elif availability == "issued":
-        clauses.append("available_quantity < total_quantity")
+        clauses.append("b.available_quantity < b.total_quantity")
+
+    sort_in_python = False
+    if len(term) >= 3:
+        clauses.insert(0, "books_fts MATCH ?")
+        params.insert(0, utils.fts_phrase(term))
+        from_sql = "FROM books_fts f JOIN books b ON b.id = f.rowid"
+        sort_in_python = limit is not None
+    elif term:
+        like = utils.like_pattern(term)
+        clauses.insert(
+            0,
+            "(b.title LIKE ? ESCAPE '\\' OR b.author LIKE ? ESCAPE '\\' "
+            "OR b.category LIKE ? ESCAPE '\\')",
+        )
+        params[0:0] = [like, like, like]
+        from_sql = "FROM books b"
+        sort_in_python = limit is not None
+    else:
+        from_sql = "FROM books b"
 
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    query = f"SELECT * FROM books {where} ORDER BY title ASC"
+    order_sql = "" if sort_in_python else " ORDER BY b.title ASC"
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = " LIMIT ?"
+        params.append(int(limit))
+
+    query = f"SELECT b.* {from_sql} {where}{order_sql}{limit_sql}"
     try:
         rows = database.fetch_all(query, tuple(params))
     except database.DatabaseError as exc:
         raise ServiceError("Unable to load books.") from exc
-    return [dict(r) for r in rows]
+
+    result = [dict(r) for r in rows]
+    if sort_in_python:
+        result.sort(key=lambda r: (r.get("title") or ""))
+    return result
 
 
 def get_book(book_id: int):
@@ -49,19 +74,14 @@ def get_book(book_id: int):
     return utils.row_to_dict(row)
 
 
-def get_active_available_books(search: str = ""):
+def get_active_available_books(search: str = "", limit: int = None):
     """Active books that currently have at least one available copy."""
-    like = utils.like_pattern(search) if search else "%"
-    query = (
-        "SELECT * FROM books WHERE status = 'ACTIVE' AND available_quantity > 0 "
-        "AND (title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' "
-        "OR category LIKE ? ESCAPE '\\') ORDER BY title ASC"
+    return get_books(
+        search=search,
+        status=config.STATUS_ACTIVE,
+        availability="available",
+        limit=limit,
     )
-    try:
-        rows = database.fetch_all(query, (like, like, like))
-    except database.DatabaseError as exc:
-        raise ServiceError("Unable to load available books.") from exc
-    return [dict(r) for r in rows]
 
 
 def add_book(data: dict) -> int:
@@ -268,12 +288,38 @@ def import_books_batch(books: list[dict]) -> dict:
     imported = updated = skipped = errors = 0
     results = []
 
+    existing = {}
+    candidate_keys = list({
+        utils.compute_book_key(
+            (d.get("title") or "").strip(),
+            (d.get("author") or "").strip() or None,
+            (d.get("category") or "").strip() or None,
+        )
+        for d in books
+        if (d.get("title") or "").strip()
+    })
+    issued_counts = {}
     try:
-        existing = {
-            r["book_key"]: dict(r)
-            for r in database.fetch_all("SELECT * FROM books")
-            if r["book_key"]
-        }
+        for i in range(0, len(candidate_keys), 500):
+            chunk = candidate_keys[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for r in database.fetch_all(
+                f"SELECT * FROM books WHERE book_key IN ({placeholders})",
+                tuple(chunk),
+            ):
+                if r["book_key"]:
+                    existing[r["book_key"]] = dict(r)
+        existing_ids = [b["id"] for b in existing.values()]
+        for i in range(0, len(existing_ids), 500):
+            chunk = existing_ids[i:i + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for r in database.fetch_all(
+                f"SELECT book_id, COUNT(*) FROM book_issues "
+                f"WHERE status = 'ISSUED' AND book_id IN ({placeholders}) "
+                f"GROUP BY book_id",
+                tuple(chunk),
+            ):
+                issued_counts[r[0]] = r[1]
     except database.DatabaseError as exc:
         raise ServiceError("Unable to load existing books.") from exc
 
@@ -327,11 +373,7 @@ def import_books_batch(books: list[dict]) -> dict:
                     if not has_stock:
                         stock_no = existing_book.get("stock_no")
 
-                    issued = conn.execute(
-                        "SELECT COUNT(*) FROM book_issues WHERE book_id = ? "
-                        "AND status = 'ISSUED'",
-                        (existing_book["id"],),
-                    ).fetchone()[0]
+                    issued = issued_counts.get(existing_book["id"], 0)
                     if total < issued:
                         errors += 1
                         results.append((row_number, "error",
