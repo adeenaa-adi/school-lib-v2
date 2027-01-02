@@ -6,3 +6,7 @@ class ServiceError(Exception):
 
     The ``message`` is safe to show directly to the librarian.
     """
+
+
+class OperationCancelled(Exception):
+    """Raised when a user cancels a long-running streaming operation."""

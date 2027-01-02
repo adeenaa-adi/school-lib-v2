@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from app import config, database, utils
 from services import ServiceError, backup_service, excel_service, local_llm_service
 from ui import icons, theme
-from ui.workers import run_worker
+from ui.workers import run_progress_worker, run_worker
 
 logger = logging.getLogger(__name__)
 
@@ -546,8 +546,16 @@ class SettingsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(
-            self.main_window or self, excel_service.export_full_backup, on_ok, on_err
+        def on_cancel():
+            theme.show_info(self, "Excel backup cancelled.", "Cancelled")
+
+        run_progress_worker(
+            self.main_window or self,
+            "Exporting Full Excel Backup",
+            excel_service.export_full_backup,
+            on_ok,
+            on_err,
+            on_cancelled=on_cancel,
         )
 
     def _restore_backup(self):

@@ -21,7 +21,7 @@ from app import config, utils
 from services import ServiceError, excel_service, report_service, student_service
 from ui import theme
 from ui.table_helpers import CleanRowDelegate, DictTableModel
-from ui.workers import run_worker
+from ui.workers import run_progress_worker, run_worker
 
 logger = logging.getLogger(__name__)
 
@@ -477,8 +477,12 @@ class ReportsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(
+        def on_cancel():
+            theme.show_info(self, "Export cancelled.", "Cancelled")
+
+        run_progress_worker(
             self.main_window or self,
+            "Exporting Report",
             excel_service.export_rows,
             on_ok,
             on_err,
@@ -487,4 +491,6 @@ class ReportsPage(QWidget):
             filename,
             sheet_title=report_type[:31],
             report_title=f"{report_type} Report",
+            total_hint=len(rows),
+            on_cancelled=on_cancel,
         )

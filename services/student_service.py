@@ -10,9 +10,15 @@ from services import ServiceError
 logger = logging.getLogger(__name__)
 
 
-def get_students(search: str = "", status: str = None, class_name: str = None,
-                 division: str = None, limit: int = None):
-    """Return students matching the search text and filters."""
+def _build_students_query(
+    search: str = "",
+    status: str = None,
+    class_name: str = None,
+    division: str = None,
+    limit: int = None,
+    count_only: bool = False,
+) -> tuple[str, tuple]:
+    """Build SQL and params for filtering students."""
     term = (search or "").strip()
     clauses = []
     params = []
@@ -46,17 +52,61 @@ def get_students(search: str = "", status: str = None, class_name: str = None,
         from_sql = "FROM students s"
 
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    if count_only:
+        return f"SELECT COUNT(*) {from_sql} {where}", tuple(params)
     limit_sql = ""
     if limit is not None:
         limit_sql = " LIMIT ?"
         params.append(int(limit))
+    return f"SELECT s.* {from_sql} {where} ORDER BY s.name ASC{limit_sql}", tuple(params)
 
-    query = f"SELECT s.* {from_sql} {where} ORDER BY s.name ASC{limit_sql}"
+
+def count_students(search: str = "", status: str = None, class_name: str = None,
+                   division: str = None) -> int:
+    """Return exact count of students matching the given filters."""
+    query, params = _build_students_query(
+        search=search, status=status, class_name=class_name,
+        division=division, count_only=True,
+    )
     try:
-        rows = database.fetch_all(query, tuple(params))
+        return int(database.fetch_value(query, params, default=0))
+    except database.DatabaseError as exc:
+        raise ServiceError("Unable to count student records.") from exc
+
+
+def get_students(search: str = "", status: str = None, class_name: str = None,
+                 division: str = None, limit: int = None):
+    """Return students matching the search text and filters."""
+    query, params = _build_students_query(
+        search=search, status=status, class_name=class_name,
+        division=division, limit=limit,
+    )
+    try:
+        rows = database.fetch_all(query, params)
     except database.DatabaseError as exc:
         raise ServiceError("Unable to load student records.") from exc
     return [_upper_division(dict(r)) for r in rows]
+
+
+def iter_students(search: str = "", status: str = None, class_name: str = None,
+                  division: str = None, batch_size: int = 5000):
+    """Stream students matching the filters in bounded-memory chunks."""
+    query, params = _build_students_query(
+        search=search, status=status, class_name=class_name, division=division,
+    )
+    conn = database.get_connection()
+    try:
+        cursor = conn.execute(query, params)
+        while True:
+            chunk = cursor.fetchmany(batch_size)
+            if not chunk:
+                break
+            for row in chunk:
+                yield _upper_division(dict(row))
+    except database.DatabaseError as exc:
+        raise ServiceError("Unable to stream student records.") from exc
+    finally:
+        conn.close()
 
 
 def get_student(student_id: int):

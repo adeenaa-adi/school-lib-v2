@@ -30,7 +30,7 @@ from ui.table_helpers import (
     DictTableModel,
     StockCodeDelegate,
 )
-from ui.workers import run_worker
+from ui.workers import run_progress_worker
 
 
 class BookFormDialog(QDialog):
@@ -425,7 +425,10 @@ class BooksPage(QWidget):
 
     def _import_excel(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Books Excel File", "", "Excel Files (*.xlsx *.xlsm)"
+            self,
+            "Select Books Excel or CSV File",
+            "",
+            "Excel & CSV Files (*.xlsx *.xlsm *.csv);;Excel Files (*.xlsx *.xlsm);;CSV Files (*.csv)",
         )
         if not path:
             return
@@ -437,16 +440,43 @@ class BooksPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self.main_window or self, excel_service.import_books, on_ok, on_err, path)
+        def on_cancel():
+            theme.show_info(self, "Import cancelled.", "Cancelled")
+            self.main_window.refresh_all()
+
+        run_progress_worker(
+            self.main_window or self,
+            "Importing Books",
+            excel_service.import_books,
+            on_ok,
+            on_err,
+            path,
+            on_cancelled=on_cancel,
+        )
 
     def _export_excel(self):
         search, status, availability = self._current_filters()
-
-        def _do_export():
-            books = book_service.get_books(
+        try:
+            count = book_service.count_books(
                 search=search, status=status, availability=availability
             )
-            return excel_service.export_books(books)
+        except ServiceError as exc:
+            theme.show_error(self, str(exc))
+            return
+
+        use_csv = False
+        if count > 50_000:
+            use_csv = theme.confirm(
+                self,
+                f"There are {count:,} books to export.\n\n"
+                "Export as fast CSV (recommended for 50,000+ rows)?\n"
+                "Choose Cancel to export as Excel (.xlsx) instead.",
+                title="Large Export",
+                ok_text="Export CSV",
+            )
+
+        export_fn = excel_service.export_books_csv if use_csv else excel_service.export_books
+        title = "Exporting Books (CSV)" if use_csv else "Exporting Books (Excel)"
 
         def on_ok(path):
             theme.show_success(
@@ -456,4 +486,17 @@ class BooksPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self.main_window or self, _do_export, on_ok, on_err)
+        def on_cancel():
+            theme.show_info(self, "Export cancelled.", "Cancelled")
+
+        run_progress_worker(
+            self.main_window or self,
+            title,
+            export_fn,
+            on_ok,
+            on_err,
+            search=search,
+            status=status,
+            availability=availability,
+            on_cancelled=on_cancel,
+        )

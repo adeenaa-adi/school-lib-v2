@@ -81,6 +81,85 @@ def get_books(search: str = "", status: str = None, availability: str = None,
     return result
 
 
+def count_books(search: str = "", status: str = None, availability: str = None) -> int:
+    """Return exact count of books matching the given filters."""
+    term = (search or "").strip()
+    clauses = []
+    params = []
+    if status in (config.STATUS_ACTIVE, config.STATUS_INACTIVE):
+        clauses.append("b.status = ?")
+        params.append(status)
+    if availability == "available":
+        clauses.append("b.available_quantity > 0")
+    elif availability == "issued":
+        clauses.append("b.available_quantity < b.total_quantity")
+    if len(term) >= 3:
+        clauses.insert(
+            0,
+            "(b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH ?) "
+            "OR b.stock_no LIKE ? ESCAPE '\\')",
+        )
+        params[0:0] = [utils.fts_phrase(term), utils.like_pattern(term)]
+    elif term:
+        like = utils.like_pattern(term)
+        clauses.insert(
+            0,
+            "(b.title LIKE ? ESCAPE '\\' OR b.author LIKE ? ESCAPE '\\' "
+            "OR b.category LIKE ? ESCAPE '\\' OR b.stock_no LIKE ? ESCAPE '\\')",
+        )
+        params[0:0] = [like, like, like, like]
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    try:
+        return int(database.fetch_value(f"SELECT COUNT(*) FROM books b {where}", tuple(params), default=0))
+    except database.DatabaseError as exc:
+        raise ServiceError("Unable to count books.") from exc
+
+
+def iter_books(search: str = "", status: str = None, availability: str = None,
+               batch_size: int = 5000):
+    """Stream books matching the given filters in bounded-memory chunks."""
+    term = (search or "").strip()
+    clauses = []
+    params = []
+    if status in (config.STATUS_ACTIVE, config.STATUS_INACTIVE):
+        clauses.append("b.status = ?")
+        params.append(status)
+    if availability == "available":
+        clauses.append("b.available_quantity > 0")
+    elif availability == "issued":
+        clauses.append("b.available_quantity < b.total_quantity")
+    if len(term) >= 3:
+        clauses.insert(
+            0,
+            "(b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH ?) "
+            "OR b.stock_no LIKE ? ESCAPE '\\')",
+        )
+        params[0:0] = [utils.fts_phrase(term), utils.like_pattern(term)]
+    elif term:
+        like = utils.like_pattern(term)
+        clauses.insert(
+            0,
+            "(b.title LIKE ? ESCAPE '\\' OR b.author LIKE ? ESCAPE '\\' "
+            "OR b.category LIKE ? ESCAPE '\\' OR b.stock_no LIKE ? ESCAPE '\\')",
+        )
+        params[0:0] = [like, like, like, like]
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    query = f"SELECT b.* FROM books b {where} ORDER BY b.title ASC"
+    conn = database.get_connection()
+    try:
+        cursor = conn.execute(query, tuple(params))
+        while True:
+            chunk = cursor.fetchmany(batch_size)
+            if not chunk:
+                break
+            for row in chunk:
+                yield dict(row)
+    except database.DatabaseError as exc:
+        raise ServiceError("Unable to stream books.") from exc
+    finally:
+        conn.close()
+
+
 def get_book(book_id: int):
     """Return a single book as a dict, or None."""
     try:

@@ -4,10 +4,14 @@ Excel is a support format only: importing books/students, exporting reports,
 and full backups. It is never the main data store.
 """
 
+import csv
+import itertools
 import logging
 import math
 import os
+import time
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime
 
 import openpyxl
@@ -19,7 +23,20 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import IllegalCharacterError
 
 from app import config, database, utils, validators
-from services import ServiceError, backup_service, book_service, student_service
+from services import (
+    OperationCancelled,
+    ServiceError,
+    backup_service,
+    book_service,
+    student_service,
+)
+
+IMPORT_BATCH_SIZE = 5000
+MAX_SUMMARY_MESSAGES = 200
+MAX_SEEN_DICT_SIZE = 100_000
+MAX_XLSX_DATA_ROWS = 1_048_500
+_PROGRESS_EVERY_EXPORT = 2000
+_PROGRESS_EVERY_CSV = 5000
 
 _EXCEL_ERRORS = {
     "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A",
@@ -41,7 +58,7 @@ _TITLE_FONT = Font(bold=True, size=14, color="111827")
 
 
 class ImportSummary:
-    """Result of an Excel import operation, shown to the user."""
+    """Result of an Excel/CSV import operation, with bounded message memory."""
 
     def __init__(self):
         self.total = 0
@@ -51,28 +68,38 @@ class ImportSummary:
         self.duplicate_in_file = 0
         self.errors = 0
         self.messages = []
+        self._overflow_messages = 0
+
+    def _append_message(self, msg: str) -> None:
+        if len(self.messages) < MAX_SUMMARY_MESSAGES:
+            self.messages.append(msg)
+        else:
+            self._overflow_messages += 1
 
     def add_imported(self, row_number):
         self.imported += 1
 
     def add_updated(self, row_number, reason=""):
         self.updated += 1
-        self.messages.append(f"Row {row_number} — Updated: {reason}")
+        self._append_message(f"Row {row_number} — Updated: {reason}")
 
     def add_skip(self, row_number, reason):
         self.skipped += 1
-        self.messages.append(f"Row {row_number} — Skipped: {reason}")
+        self._append_message(f"Row {row_number} — Skipped: {reason}")
 
     def add_duplicate_in_file(self, row_number, original_row):
         self.duplicate_in_file += 1
-        self.messages.append(
+        self._append_message(
             f"Row {row_number} — Duplicate in workbook: "
             f"Same record already appeared at row {original_row}."
         )
 
     def add_error(self, row_number, reason):
         self.errors += 1
-        self.messages.append(f"Row {row_number} — Failed: {reason}")
+        self._append_message(f"Row {row_number} — Failed: {reason}")
+
+    def add_detail(self, message: str) -> None:
+        self._append_message(message)
 
     def as_text(self) -> str:
         lines = [
@@ -88,8 +115,9 @@ class ImportSummary:
             lines.append("")
             lines.append("Details:")
             lines.extend(self.messages[:25])
-            if len(self.messages) > 25:
-                lines.append(f"...and {len(self.messages) - 25} more.")
+            hidden = max(0, len(self.messages) - 25) + self._overflow_messages
+            if hidden > 0:
+                lines.append(f"...and {hidden} more.")
         return "\n".join(lines)
 
 
@@ -192,29 +220,120 @@ def _safe_cell(worksheet, value, font=None, fill=None, alignment=None):
     return clean
 
 
+@contextmanager
+def _open_tabular_rows(file_path: str, preferred_sheet: str = None, expected_headers=None):
+    """Yield (headers, header_row_idx, row_iterator) for .csv, .xlsx, or .xlsm files."""
+    if not file_path or not os.path.exists(file_path):
+        raise ServiceError("Selected file could not be found.")
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext == ".csv":
+        handle = None
+        try:
+            handle = open(file_path, "r", encoding="utf-8-sig", newline="")
+        except OSError as exc:
+            raise ServiceError("Could not open the CSV file.") from exc
+        try:
+            reader = csv.reader(handle)
+            buffered = []
+            for _ in range(10):
+                row = next(reader, None)
+                if row is None:
+                    break
+                buffered.append(tuple(row))
+            if not buffered:
+                raise ServiceError("The CSV file appears to be empty.")
+            expected = {h.lower() for h in (expected_headers or ())}
+            headers = {}
+            header_row = 1
+            first_headers = {}
+            for row_idx, row in enumerate(buffered, start=1):
+                hmap = {}
+                for idx, val in enumerate(row):
+                    key = str(val).strip().lower()
+                    if key and key not in hmap:
+                        hmap[key] = idx
+                if row_idx == 1:
+                    first_headers = hmap
+                if not expected or (hmap and any(name in hmap for name in expected)):
+                    headers = hmap
+                    header_row = row_idx
+                    break
+            else:
+                headers = first_headers
+                header_row = 1
+            tail_rows = itertools.chain(buffered[header_row:], (tuple(r) for r in reader))
+            yield headers, header_row, tail_rows
+        finally:
+            if handle is not None:
+                handle.close()
+        return
+
+    workbook, worksheet = _open_workbook(file_path, preferred_sheet=preferred_sheet)
+    try:
+        headers, header_row = _header_map(worksheet, expected_headers=expected_headers)
+        if not headers:
+            raise ServiceError("The Excel file appears to be empty.")
+        row_iter = worksheet.iter_rows(min_row=header_row + 1, values_only=True)
+        yield headers, header_row, row_iter
+    finally:
+        workbook.close()
+
+
+def _check_cancelled(cancel_event) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise OperationCancelled("Operation cancelled by user.")
+
+
+def _csv_safe_value(value):
+    clean = _clean_excel_value(value)
+    if clean is None:
+        return ""
+    if isinstance(clean, str) and clean and (
+        clean[0] in _FORMULA_PREFIXES or clean.lstrip()[:1] in ("=", "+", "-", "@")
+    ):
+        return "'" + clean
+    return clean
+
+
 # ---------------------------------------------------------------------------
 # Import: books
 # ---------------------------------------------------------------------------
-def import_books(file_path: str) -> ImportSummary:
-    """Import books from an Excel file. Returns an ImportSummary.
-
-    Uses normalized (title + author + category) as the unique key, so changing
-    any of those creates a new book rather than editing one. New books are
-    inserted; existing books with unchanged data are skipped; existing books
-    with a changed quantity are updated (preserving currently issued copies).
-    Duplicate rows within the same workbook are detected and skipped.
-    """
+def import_books(
+    file_path: str,
+    progress_cb=None,
+    cancel_event=None,
+    batch_size: int = IMPORT_BATCH_SIZE,
+) -> ImportSummary:
+    """Import books from an Excel or CSV file in constant-memory batches."""
     summary = ImportSummary()
-    workbook, worksheet = _open_workbook(file_path, preferred_sheet="Books")
-    try:
-        headers, header_row = _header_map(
-            worksheet, expected_headers=("book title", "title")
-        )
-        if not headers:
-            raise ServiceError("The Excel file appears to be empty.")
+    batch_size = max(1, int(batch_size or IMPORT_BATCH_SIZE))
 
-        seen_in_file = {}
-        books = []
+    def _flush_books(batch: list[dict]) -> None:
+        if not batch:
+            return
+        result = book_service.import_books_batch(batch)
+        for row_number, kind, reason in result["results"]:
+            if kind == "imported":
+                summary.add_imported(row_number)
+            elif kind == "updated":
+                summary.add_updated(row_number, reason)
+            elif kind == "skipped":
+                summary.add_skip(row_number, reason)
+            else:
+                summary.add_error(row_number, reason)
+        batch.clear()
+        if progress_cb is not None:
+            progress_cb(summary.total, 0, f"Imported {summary.total:,} book row(s)...")
+        time.sleep(0)
+
+    with _open_tabular_rows(
+        file_path,
+        preferred_sheet="Books",
+        expected_headers=("book title", "title"),
+    ) as (headers, header_row, row_iter):
+        seen_in_file: dict[str, int] = {}
+        seen_overflow: set[str] = set()
+        books: list[dict] = []
         has_quantity = any(
             name in headers for name in ("total quantity", "total qty", "quantity")
         )
@@ -223,10 +342,7 @@ def import_books(file_path: str) -> ImportSummary:
             name in headers for name in ("stock no", "stock_no", "stock number")
         )
 
-        for row_number, row in enumerate(
-            worksheet.iter_rows(min_row=header_row + 1, values_only=True),
-            start=header_row + 1,
-        ):
+        for row_number, row in enumerate(row_iter, start=header_row + 1):
             if row is None or all(c is None or str(c).strip() == "" for c in row):
                 continue
             summary.total += 1
@@ -278,7 +394,13 @@ def import_books(file_path: str) -> ImportSummary:
             if book_key in seen_in_file:
                 summary.add_duplicate_in_file(row_number, seen_in_file[book_key])
                 continue
-            seen_in_file[book_key] = row_number
+            if book_key in seen_overflow:
+                summary.add_duplicate_in_file(row_number, "an earlier row")
+                continue
+            if len(seen_in_file) < MAX_SEEN_DICT_SIZE:
+                seen_in_file[book_key] = row_number
+            else:
+                seen_overflow.add(book_key)
 
             books.append({
                 "row": row_number,
@@ -295,19 +417,13 @@ def import_books(file_path: str) -> ImportSummary:
                 "has_stock": has_stock,
             })
 
+            if len(books) >= batch_size:
+                _check_cancelled(cancel_event)
+                _flush_books(books)
+
         if books:
-            result = book_service.import_books_batch(books)
-            for row_number, kind, reason in result["results"]:
-                if kind == "imported":
-                    summary.add_imported(row_number)
-                elif kind == "updated":
-                    summary.add_updated(row_number, reason)
-                elif kind == "skipped":
-                    summary.add_skip(row_number, reason)
-                else:
-                    summary.add_error(row_number, reason)
-    finally:
-        workbook.close()
+            _check_cancelled(cancel_event)
+            _flush_books(books)
 
     utils.log_activity(
         "BOOKS_IMPORTED",
@@ -325,36 +441,43 @@ def import_books(file_path: str) -> ImportSummary:
 # ---------------------------------------------------------------------------
 # Import: students
 # ---------------------------------------------------------------------------
-def import_students(file_path: str) -> ImportSummary:
-    """Import students from Excel. Returns an ImportSummary.
-
-    Uses student_code as the unique key. New students are inserted;
-    existing students with unchanged data are skipped; existing students
-    with changed metadata (name, class, division) are updated.
-    Duplicate rows within the same workbook are detected and skipped.
-
-    Performs the entire import in a single database transaction for
-    performance (one commit instead of one per row).
-    """
+def import_students(
+    file_path: str,
+    progress_cb=None,
+    cancel_event=None,
+    batch_size: int = IMPORT_BATCH_SIZE,
+) -> ImportSummary:
+    """Import students from an Excel or CSV file in constant-memory batches."""
     summary = ImportSummary()
-    workbook, worksheet = _open_workbook(file_path, preferred_sheet="Students")
-    try:
-        headers, header_row = _header_map(
-            worksheet,
-            expected_headers=("student id", "student code", "admission number"),
-        )
-        if not headers:
-            raise ServiceError("The Excel file appears to be empty.")
+    batch_size = max(1, int(batch_size or IMPORT_BATCH_SIZE))
 
+    def _flush_students(batch: list[dict]) -> None:
+        if not batch:
+            return
+        result = student_service.import_students_batch(batch)
+        summary.imported += result["imported"]
+        summary.updated += result["updated"]
+        summary.skipped += result["skipped"]
+        summary.errors += result["errors"]
+        for code, msg in result["error_details"]:
+            summary.add_detail(f"Code {code} — Failed: {msg}")
+        batch.clear()
+        if progress_cb is not None:
+            progress_cb(summary.total, 0, f"Imported {summary.total:,} student row(s)...")
+        time.sleep(0)
+
+    with _open_tabular_rows(
+        file_path,
+        preferred_sheet="Students",
+        expected_headers=("student id", "student code", "admission number"),
+    ) as (headers, header_row, row_iter):
         has_class = any(name in headers for name in ("class", "class name"))
         has_division = "division" in headers
-        seen_in_file = {}
-        students = []
+        seen_in_file: dict[str, int] = {}
+        seen_overflow: set[str] = set()
+        students: list[dict] = []
 
-        for row_number, row in enumerate(
-            worksheet.iter_rows(min_row=header_row + 1, values_only=True),
-            start=header_row + 1,
-        ):
+        for row_number, row in enumerate(row_iter, start=header_row + 1):
             if row is None or all(c is None or str(c).strip() == "" for c in row):
                 continue
             summary.total += 1
@@ -383,7 +506,13 @@ def import_students(file_path: str) -> ImportSummary:
             if code_normalized in seen_in_file:
                 summary.add_duplicate_in_file(row_number, seen_in_file[code_normalized])
                 continue
-            seen_in_file[code_normalized] = row_number
+            if code_normalized in seen_overflow:
+                summary.add_duplicate_in_file(row_number, "an earlier row")
+                continue
+            if len(seen_in_file) < MAX_SEEN_DICT_SIZE:
+                seen_in_file[code_normalized] = row_number
+            else:
+                seen_overflow.add(code_normalized)
 
             students.append({
                 "student_code": code,
@@ -394,16 +523,13 @@ def import_students(file_path: str) -> ImportSummary:
                 "has_division": has_division,
             })
 
+            if len(students) >= batch_size:
+                _check_cancelled(cancel_event)
+                _flush_students(students)
+
         if students:
-            result = student_service.import_students_batch(students)
-            summary.imported = result["imported"]
-            summary.updated = result["updated"]
-            summary.skipped += result["skipped"]
-            summary.errors += result["errors"]
-            for code, msg in result["error_details"]:
-                summary.messages.append(f"Code {code} — Failed: {msg}")
-    finally:
-        workbook.close()
+            _check_cancelled(cancel_event)
+            _flush_students(students)
 
     logger.debug(
         "import_students: %d total, %d imported, %d updated, %d skipped, %d errors",
@@ -416,20 +542,29 @@ def import_students(file_path: str) -> ImportSummary:
 # ---------------------------------------------------------------------------
 # Export helpers
 # ---------------------------------------------------------------------------
-def export_rows(columns, rows, filename: str, sheet_title: str = "Report",
-                report_title: str = None) -> str:
+def export_rows(
+    columns,
+    rows,
+    filename: str,
+    sheet_title: str = "Report",
+    report_title: str = None,
+    progress_cb=None,
+    cancel_event=None,
+    total_hint: int = 0,
+    max_rows_per_sheet: int = MAX_XLSX_DATA_ROWS,
+) -> str:
     """Write a generic (columns, rows) report to an Excel file in exports/.
 
-    ``columns`` are display headers; ``rows`` are dicts. Values are matched to
-    columns by position using each dict's values in insertion order. Returns
-    the saved file path.
+    Streams rows in a single pass with O(1) memory and automatically spills to
+    continuation worksheets when exceeding ``max_rows_per_sheet``.
     """
     workbook = Workbook(write_only=True)
-    worksheet = workbook.create_sheet(title=_safe_sheet_name(sheet_title))
+    base_title = sheet_title or "Report"
+    worksheet = workbook.create_sheet(title=_safe_sheet_name(base_title))
 
     school = utils.get_setting("school_name", "")
     library = utils.get_setting("library_name", "")
-    heading = report_title or sheet_title
+    heading = report_title or base_title
 
     title_cell = _safe_cell(worksheet, f"{heading}", font=_TITLE_FONT)
     meta = []
@@ -443,10 +578,35 @@ def export_rows(columns, rows, filename: str, sheet_title: str = "Report",
         [_safe_cell(worksheet, f"Exported on: {utils.now_timestamp()}")],
         [],
     ]
+
+    def _new_sheet(part_num: int):
+        suffix = f" ({part_num})"
+        name = _safe_sheet_name(base_title[: 31 - len(suffix)] + suffix)
+        return workbook.create_sheet(title=name)
+
+    path = None
     try:
-        _write_table_stream(worksheet, columns, rows, pre_rows=pre_rows)
+        _write_table_stream(
+            worksheet,
+            columns,
+            rows,
+            pre_rows=pre_rows,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            total_hint=total_hint,
+            max_data_rows=max_rows_per_sheet,
+            on_overflow_sheet=_new_sheet,
+        )
+        _check_cancelled(cancel_event)
         path = _export_path(filename)
         workbook.save(path)
+    except OperationCancelled:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
     except (OSError, IllegalCharacterError, ValueError) as exc:
         raise ServiceError(
             "Could not save the Excel file. Check folder permissions."
@@ -454,53 +614,234 @@ def export_rows(columns, rows, filename: str, sheet_title: str = "Report",
     return path
 
 
-def export_books(rows=None) -> str:
-    """Export the full books list to Excel."""
+def _book_export_row(b):
+    return {
+        "id": b["id"], "title": b["title"], "author": b.get("author"),
+        "category": b.get("category"),
+        "total_quantity": b["total_quantity"],
+        "available_quantity": b["available_quantity"],
+        "stock_no": b.get("stock_no") or "",
+        "price": b.get("price", 0.0),
+        "status": b.get("status", config.STATUS_ACTIVE),
+        "created_at": b.get("created_at"),
+        "updated_at": b.get("updated_at"),
+    }
+
+
+def _student_export_row(s):
+    return {
+        "student_code": s["student_code"], "name": s["name"],
+        "class_name": s.get("class_name"), "division": s.get("division"),
+        "status": s["status"],
+        "created_at": s.get("created_at"), "updated_at": s.get("updated_at"),
+    }
+
+
+_BOOK_EXPORT_COLS = [
+    "Book ID", "Title", "Author", "Category",
+    "Total Quantity", "Available Quantity", "Stock no", "Price",
+    "Status", "Created At", "Updated At",
+]
+_STUDENT_EXPORT_COLS = [
+    "Student ID", "Student Name", "Class", "Division",
+    "Status", "Created At", "Updated At",
+]
+
+
+def export_books(
+    rows=None,
+    search: str = "",
+    status: str = None,
+    availability: str = None,
+    progress_cb=None,
+    cancel_event=None,
+) -> str:
+    """Export books to Excel using constant-memory streaming."""
     if rows is None:
-        rows = book_service.get_books()
-    columns = ["Book ID", "Title", "Author", "Category",
-               "Total Quantity", "Available Quantity", "Stock no", "Price",
-               "Status", "Created At", "Updated At"]
-    table = [
-        {
-            "id": b["id"], "title": b["title"], "author": b.get("author"),
-            "category": b.get("category"),
-            "total_quantity": b["total_quantity"],
-            "available_quantity": b["available_quantity"],
-            "stock_no": b.get("stock_no") or "",
-            "price": b.get("price", 0.0),
-            "status": b.get("status", config.STATUS_ACTIVE),
-            "created_at": b.get("created_at"),
-            "updated_at": b.get("updated_at"),
-        }
-        for b in rows
-    ]
-    return export_rows(columns, table, _timestamped_filename("books_export"), "Books", "Books List")
+        total_hint = book_service.count_books(
+            search=search, status=status, availability=availability
+        )
+        source = book_service.iter_books(
+            search=search, status=status, availability=availability
+        )
+    else:
+        total_hint = len(rows) if hasattr(rows, "__len__") else 0
+        source = rows
+    table = (_book_export_row(b) for b in source)
+    return export_rows(
+        _BOOK_EXPORT_COLS,
+        table,
+        _timestamped_filename("books_export"),
+        "Books",
+        "Books List",
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        total_hint=total_hint,
+    )
 
 
-def export_students(rows=None) -> str:
-    """Export the full students list to Excel."""
+def export_students(
+    rows=None,
+    search: str = "",
+    status: str = None,
+    progress_cb=None,
+    cancel_event=None,
+) -> str:
+    """Export students to Excel using constant-memory streaming."""
     if rows is None:
-        rows = student_service.get_students()
-    columns = ["Student ID", "Student Name", "Class", "Division",
-               "Status", "Created At", "Updated At"]
-    table = [
-        {
-            "student_code": s["student_code"], "name": s["name"],
-            "class_name": s.get("class_name"), "division": s.get("division"),
-            "status": s["status"],
-            "created_at": s.get("created_at"), "updated_at": s.get("updated_at"),
-        }
-        for s in rows
-    ]
-    return export_rows(columns, table, _timestamped_filename("students_export"), "Students",
-                       "Students List")
+        total_hint = student_service.count_students(search=search, status=status)
+        source = student_service.iter_students(search=search, status=status)
+    else:
+        total_hint = len(rows) if hasattr(rows, "__len__") else 0
+        source = rows
+    table = (_student_export_row(s) for s in source)
+    return export_rows(
+        _STUDENT_EXPORT_COLS,
+        table,
+        _timestamped_filename("students_export"),
+        "Students",
+        "Students List",
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        total_hint=total_hint,
+    )
 
 
-def export_full_backup(directory: str = None) -> str:
+def _export_csv_stream(
+    columns,
+    rows,
+    filename: str,
+    progress_cb=None,
+    cancel_event=None,
+    total_hint: int = 0,
+) -> str:
+    """Stream rows directly to a formula-safe UTF-8-BOM CSV file atomically."""
+    _check_cancelled(cancel_event)
+    path = _export_path(filename)
+    stem, ext = os.path.splitext(path)
+    counter = 1
+    while os.path.exists(path):
+        path = f"{stem}_{counter}{ext}"
+        counter += 1
+    tmp_path = path + ".tmp"
+    col_count = len(columns)
+    written = 0
+    try:
+        with open(tmp_path, "w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([_csv_safe_value(h) for h in columns])
+            for row in rows:
+                writer.writerow(
+                    [_csv_safe_value(v) for v in list(row.values())[:col_count]]
+                )
+                written += 1
+                if written % _PROGRESS_EVERY_CSV == 0:
+                    _check_cancelled(cancel_event)
+                    if progress_cb is not None:
+                        progress_cb(written, total_hint, f"Exported {written:,} rows...")
+                    time.sleep(0)
+        _check_cancelled(cancel_event)
+        os.replace(tmp_path, path)
+        if progress_cb is not None:
+            progress_cb(written, total_hint or written, f"Exported {written:,} rows.")
+    except OperationCancelled:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+    except OSError as exc:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise ServiceError(
+            "Could not save the CSV file. Check folder permissions."
+        ) from exc
+    return path
+
+
+def export_books_csv(
+    rows=None,
+    search: str = "",
+    status: str = None,
+    availability: str = None,
+    progress_cb=None,
+    cancel_event=None,
+) -> str:
+    """Fast streaming CSV export for large book libraries (100k–1M+ rows)."""
+    if rows is None:
+        total_hint = book_service.count_books(
+            search=search, status=status, availability=availability
+        )
+        source = book_service.iter_books(
+            search=search, status=status, availability=availability
+        )
+    else:
+        total_hint = len(rows) if hasattr(rows, "__len__") else 0
+        source = rows
+    table = (_book_export_row(b) for b in source)
+    return _export_csv_stream(
+        _BOOK_EXPORT_COLS,
+        table,
+        _timestamped_filename("books_export", ".csv"),
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        total_hint=total_hint,
+    )
+
+
+def export_students_csv(
+    rows=None,
+    search: str = "",
+    status: str = None,
+    progress_cb=None,
+    cancel_event=None,
+) -> str:
+    """Fast streaming CSV export for large student directories (100k–1M+ rows)."""
+    if rows is None:
+        total_hint = student_service.count_students(search=search, status=status)
+        source = student_service.iter_students(search=search, status=status)
+    else:
+        total_hint = len(rows) if hasattr(rows, "__len__") else 0
+        source = rows
+    table = (_student_export_row(s) for s in source)
+    return _export_csv_stream(
+        _STUDENT_EXPORT_COLS,
+        table,
+        _timestamped_filename("students_export", ".csv"),
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        total_hint=total_hint,
+    )
+
+
+def _stream_query(query: str, mapper=None, batch_size: int = 5000):
+    """Yield rows from a dedicated SQLite cursor in bounded-memory chunks."""
+    conn = database.get_connection()
+    try:
+        cursor = conn.execute(query)
+        while True:
+            chunk = cursor.fetchmany(batch_size)
+            if not chunk:
+                break
+            for r in chunk:
+                d = dict(r)
+                yield mapper(d) if mapper is not None else d
+    finally:
+        conn.close()
+
+
+def export_full_backup(
+    directory: str = None,
+    progress_cb=None,
+    cancel_event=None,
+) -> str:
     """Export books, students, book_issues, and settings to one workbook.
 
-    Saved in the backups folder by default. Returns the saved path.
+    Streams every table via SQLite fetchmany chunks in O(batch) memory.
     """
     target_dir = backup_service.get_backup_dir(directory)
     try:
@@ -514,23 +855,12 @@ def export_full_backup(directory: str = None) -> str:
     try:
         # Books sheet
         ws_books = workbook.create_sheet("Books")
-        book_cols = ["Book ID", "Title", "Author", "Category",
-                     "Total Quantity", "Available Quantity", "Stock no", "Price",
-                     "Status", "Created At", "Updated At"]
         _write_table_stream(
             ws_books,
-            book_cols,
-            [{
-                "id": r["id"], "title": r["title"],
-                "author": r["author"], "category": r["category"],
-                "total_quantity": r["total_quantity"],
-                "available_quantity": r["available_quantity"],
-                "stock_no": r["stock_no"] or "",
-                "price": r["price"],
-                "status": r["status"],
-                "created_at": r["created_at"],
-                "updated_at": r["updated_at"],
-            } for r in database.fetch_all("SELECT * FROM books ORDER BY id")],
+            _BOOK_EXPORT_COLS,
+            _stream_query("SELECT * FROM books ORDER BY id", mapper=_book_export_row),
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
         )
 
         # Students sheet
@@ -540,26 +870,46 @@ def export_full_backup(directory: str = None) -> str:
         _write_table_stream(
             ws_students,
             student_cols,
-            [_student_backup_row(r) for r in database.fetch_all("SELECT * FROM students ORDER BY id")],
+            _stream_query("SELECT * FROM students ORDER BY id", mapper=_student_backup_row),
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
         )
 
         # Book issues sheet
         ws_issues = workbook.create_sheet("Book Issues")
         issue_cols = ["Issue ID", "Student ID", "Student Name", "Book Title",
                       "Issue Date", "Due Date", "Return Date", "Status", "Remarks"]
-        _write_table_stream(ws_issues, issue_cols, _issue_backup_rows())
+        _write_table_stream(
+            ws_issues,
+            issue_cols,
+            _stream_query(
+                "SELECT bi.id AS issue_id, s.student_code, s.name AS student_name, "
+                "b.title AS book_title, bi.issue_date, bi.due_date, bi.return_date, "
+                "bi.status, bi.remarks FROM book_issues bi "
+                "JOIN books b ON bi.book_id = b.id "
+                "JOIN students s ON bi.student_id = s.id ORDER BY bi.id"
+            ),
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
 
         # Settings sheet
         ws_settings = workbook.create_sheet("Settings")
         _write_table_stream(
             ws_settings,
             ["Setting Key", "Setting Value"],
-            [dict(r) for r in database.fetch_all(
-                "SELECT setting_key, setting_value FROM settings ORDER BY setting_key")],
+            _stream_query(
+                "SELECT setting_key, setting_value FROM settings ORDER BY setting_key"
+            ),
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
         )
 
+        _check_cancelled(cancel_event)
         path = os.path.join(target_dir, _timestamped_filename("library_full_backup"))
         workbook.save(path)
+    except OperationCancelled:
+        raise
     except (OSError, IllegalCharacterError, ValueError, database.DatabaseError) as exc:
         raise ServiceError(
             "Could not save the Excel backup. Check folder permissions."
@@ -582,38 +932,13 @@ def _student_backup_row(row):
     }
 
 
-def _issue_backup_rows():
-    rows = database.fetch_all(
-        "SELECT bi.id AS issue_id, s.student_code, s.name AS student_name, "
-        "b.title AS book_title, bi.issue_date, bi.due_date, bi.return_date, "
-        "bi.status, bi.remarks FROM book_issues bi "
-        "JOIN books b ON bi.book_id = b.id "
-        "JOIN students s ON bi.student_id = s.id ORDER BY bi.id"
-    )
-    return [dict(r) for r in rows]
-
-
-def _write_table_stream(worksheet, columns, rows, pre_rows=None):
-    """Stream headers + rows to a write_only worksheet with auto-sized widths."""
-    col_count = len(columns)
-    max_widths = [len(str(h)) for h in columns]
-    for row in rows:
-        for col_idx, value in enumerate(row.values()):
-            if col_idx >= col_count:
-                break
-            if value is not None:
-                length = len(str(value))
-                if length > max_widths[col_idx]:
-                    max_widths[col_idx] = length
-
+def _apply_column_widths(worksheet, max_widths):
     for col_idx, width in enumerate(max_widths):
         letter = get_column_letter(col_idx + 1)
         worksheet.column_dimensions[letter].width = min(width + 4, 45)
 
-    if pre_rows:
-        for pre in pre_rows:
-            worksheet.append(pre)
 
+def _write_header_row(worksheet, columns):
     header_cells = [
         _safe_cell(
             worksheet,
@@ -626,12 +951,64 @@ def _write_table_stream(worksheet, columns, rows, pre_rows=None):
     ]
     worksheet.append(header_cells)
 
-    for row in rows:
+
+def _write_table_stream(
+    worksheet,
+    columns,
+    rows,
+    pre_rows=None,
+    progress_cb=None,
+    cancel_event=None,
+    total_hint: int = 0,
+    max_data_rows: int = None,
+    on_overflow_sheet=None,
+):
+    """Stream headers + rows in a SINGLE pass with O(1) memory and spillover."""
+    col_count = len(columns)
+    max_widths = [len(str(h)) for h in columns]
+    row_iter = iter(rows)
+    sample = list(itertools.islice(row_iter, 200))
+    for row in sample:
+        for col_idx, value in enumerate(row.values()):
+            if col_idx >= col_count:
+                break
+            if value is not None:
+                length = len(str(value))
+                if length > max_widths[col_idx]:
+                    max_widths[col_idx] = length
+
+    _apply_column_widths(worksheet, max_widths)
+    if pre_rows:
+        for pre in pre_rows:
+            worksheet.append(pre)
+    _write_header_row(worksheet, columns)
+
+    current_ws = worksheet
+    sheet_rows = 0
+    written = 0
+    part_num = 1
+    for row in itertools.chain(sample, row_iter):
+        if max_data_rows and on_overflow_sheet is not None and sheet_rows >= max_data_rows:
+            part_num += 1
+            current_ws = on_overflow_sheet(part_num)
+            _apply_column_widths(current_ws, max_widths)
+            _write_header_row(current_ws, columns)
+            sheet_rows = 0
         out = [
-            _safe_cell(worksheet, value)
+            _safe_cell(current_ws, value)
             for value in list(row.values())[:col_count]
         ]
-        worksheet.append(out)
+        current_ws.append(out)
+        sheet_rows += 1
+        written += 1
+        if written % _PROGRESS_EVERY_EXPORT == 0:
+            _check_cancelled(cancel_event)
+            if progress_cb is not None:
+                progress_cb(written, total_hint, f"Exported {written:,} rows...")
+            time.sleep(0)
+
+    if progress_cb is not None:
+        progress_cb(written, total_hint or written, f"Exported {written:,} rows.")
 
 
 def _open_workbook(file_path: str, preferred_sheet: str = None):

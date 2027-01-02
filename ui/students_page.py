@@ -36,7 +36,7 @@ from ui.table_helpers import (
     DictTableModel,
     StockCodeDelegate,
 )
-from ui.workers import run_worker
+from ui.workers import run_progress_worker
 
 logger = logging.getLogger(__name__)
 
@@ -496,7 +496,10 @@ class StudentsPage(QWidget):
 
     def _import_excel(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Students Excel File", "", "Excel Files (*.xlsx *.xlsm)"
+            self,
+            "Select Students Excel or CSV File",
+            "",
+            "Excel & CSV Files (*.xlsx *.xlsm *.csv);;Excel Files (*.xlsx *.xlsm);;CSV Files (*.csv)",
         )
         if not path:
             return
@@ -508,16 +511,43 @@ class StudentsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self.main_window or self, excel_service.import_students, on_ok, on_err, path)
+        def on_cancel():
+            theme.show_info(self, "Import cancelled.", "Cancelled")
+            self.main_window.refresh_all()
+
+        run_progress_worker(
+            self.main_window or self,
+            "Importing Students",
+            excel_service.import_students,
+            on_ok,
+            on_err,
+            path,
+            on_cancelled=on_cancel,
+        )
 
     def _export_excel(self):
         status_map = {"Status: Active": "ACTIVE", "Status: Inactive": "INACTIVE"}
         status = status_map.get(self.status_filter.currentText())
         search = self.search_input.text()
+        try:
+            count = student_service.count_students(search=search, status=status)
+        except ServiceError as exc:
+            theme.show_error(self, str(exc))
+            return
 
-        def _do_export():
-            students = student_service.get_students(search=search, status=status)
-            return excel_service.export_students(students)
+        use_csv = False
+        if count > 50_000:
+            use_csv = theme.confirm(
+                self,
+                f"There are {count:,} students to export.\n\n"
+                "Export as fast CSV (recommended for 50,000+ rows)?\n"
+                "Choose Cancel to export as Excel (.xlsx) instead.",
+                title="Large Export",
+                ok_text="Export CSV",
+            )
+
+        export_fn = excel_service.export_students_csv if use_csv else excel_service.export_students
+        title = "Exporting Students (CSV)" if use_csv else "Exporting Students (Excel)"
 
         def on_ok(path):
             theme.show_success(
@@ -527,4 +557,16 @@ class StudentsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self.main_window or self, _do_export, on_ok, on_err)
+        def on_cancel():
+            theme.show_info(self, "Export cancelled.", "Cancelled")
+
+        run_progress_worker(
+            self.main_window or self,
+            title,
+            export_fn,
+            on_ok,
+            on_err,
+            search=search,
+            status=status,
+            on_cancelled=on_cancel,
+        )
