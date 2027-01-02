@@ -45,7 +45,7 @@ if exist "dist-onefile" (
 )
 
 REM Remove Python cache files from source directories only (not .venv)
-for %%p in (app services ui tests) do (
+for %%p in (app services ui ml tests) do (
     if exist "%%p" (
         for /d /r "%%p" %%d in (__pycache__) do @if exist "%%d" rmdir /s /q "%%d" 2>nul
         del /s /q "%%p\*.pyc" 2>nul
@@ -115,7 +115,7 @@ echo.
 
 for %%f in ("!EXE_PATH!") do (
     echo Path: !EXE_PATH!
-    echo Size: %%~zf bytes  (%%~zf)
+    echo Size: %%~zf bytes
     echo Modified: %%~tf
 )
 

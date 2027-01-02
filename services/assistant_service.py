@@ -741,18 +741,34 @@ def _handle_pending(norm_text: str, parsed: tuple | None = None) -> AssistantRes
     )
 
 
-def _handle_student_lookup(raw_text: str, norm_text: str) -> AssistantResponse:
+def _handle_student_lookup(
+    raw_text: str,
+    norm_text: str,
+    ctx: ConversationContext | None = None,
+) -> AssistantResponse:
     code = _extract_student_code(raw_text)
     target = code
-    if not target:
+    students = []
+    if code:
+        students = resolve_students(code, active_only=False, limit=MAX_CHOICES)
+    else:
         cleaned = re.sub(
             r"\b(?:what|books|does|has|have|currently|issued|borrowed|pending|"
             r"history|of|for|student|show|find|lookup|check|the|right|now|else)\b",
             " ",
             norm_text,
         )
-        target = _clean_manglish_entity(" ".join(cleaned.split()).strip(" ?.,'\""))
-    students = resolve_students(target, active_only=False, limit=MAX_CHOICES)
+        raw_target = " ".join(cleaned.split()).strip(" ?.,'\"")
+        # Try the unstripped name first so names like Nikhil/Sunil/Vishnu are never mangled.
+        target = raw_target
+        if raw_target:
+            students = resolve_students(raw_target, active_only=False, limit=MAX_CHOICES)
+        if not students and raw_target:
+            manglish_target = _clean_manglish_entity(raw_target)
+            if manglish_target and manglish_target.lower() != raw_target.lower():
+                students = resolve_students(manglish_target, active_only=False, limit=MAX_CHOICES)
+                if students:
+                    target = manglish_target
     if not students:
         return AssistantResponse(
             reply=f"I couldn't find a student matching '{target or raw_text}'.",
@@ -771,6 +787,8 @@ def _handle_student_lookup(raw_text: str, norm_text: str) -> AssistantResponse:
         )
 
     st = students[0]
+    if ctx is not None:
+        ctx.last_student = st
     history = student_service.get_student_history(st["id"])
     active = [h for h in history if h.get("status") == "ISSUED"]
     norm_tokens = set(norm_text.split())
@@ -1263,7 +1281,15 @@ def _handle_return_intent(raw_text: str) -> AssistantResponse:
 
 
 def _handle_add_book_intent(raw_text: str, prefix_tokens: int = 2) -> AssistantResponse:
-    body = _strip_leading_tokens(raw_text, prefix_tokens)
+    m_cmd = re.match(
+        r"^\s*(?:please\s+)?(?:add|create|insert|register)\s+(?:a\s+)?(?:new\s+)?books?\b\s*",
+        raw_text or "",
+        re.IGNORECASE,
+    )
+    if m_cmd:
+        body = (raw_text or "")[m_cmd.end():].strip()
+    else:
+        body = _strip_leading_tokens(raw_text, prefix_tokens)
 
     fields = {
         "title": "",
@@ -1312,7 +1338,15 @@ def _handle_add_book_intent(raw_text: str, prefix_tokens: int = 2) -> AssistantR
 
 
 def _handle_add_student_intent(raw_text: str, prefix_tokens: int = 2) -> AssistantResponse:
-    body = _strip_leading_tokens(raw_text, prefix_tokens)
+    m_cmd = re.match(
+        r"^\s*(?:please\s+)?(?:add|create|insert|register)\s+(?:a\s+)?(?:new\s+)?students?\b\s*",
+        raw_text or "",
+        re.IGNORECASE,
+    )
+    if m_cmd:
+        body = (raw_text or "")[m_cmd.end():].strip()
+    else:
+        body = _strip_leading_tokens(raw_text, prefix_tokens)
 
     fields = {
         "student_code": "",
@@ -1524,11 +1558,20 @@ def _handle_book_fact(raw_text: str, norm_text: str, kind: str, ctx: Conversatio
         " ",
         norm_text,
     )
-    term = _clean_manglish_entity(" ".join(cleaned.split()).strip(" ?.,'\""))
-    if not term and ctx.last_book:
+    raw_term = " ".join(cleaned.split()).strip(" ?.,'\"")
+    term = raw_term
+    if not raw_term and ctx.last_book:
         books = [ctx.last_book]
     else:
-        books = resolve_books(term, active_only=False, available_only=False, limit=MAX_CHOICES)
+        books = resolve_books(raw_term, active_only=False, available_only=False, limit=MAX_CHOICES)
+        if not books and raw_term:
+            manglish_term = _clean_manglish_entity(raw_term)
+            if manglish_term and manglish_term.lower() != raw_term.lower():
+                books = resolve_books(
+                    manglish_term, active_only=False, available_only=False, limit=MAX_CHOICES
+                )
+                if books:
+                    term = manglish_term
 
     if not books:
         return AssistantResponse(
@@ -1805,24 +1848,26 @@ def _handle_categories() -> AssistantResponse:
 def _handle_price_filter(norm_text: str, ctx: ConversationContext) -> AssistantResponse | None:
     m_under = re.search(r"\b(?:under|below|less\s+than|cheaper\s+than|<=?)\s*(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)\b", norm_text)
     m_over = re.search(r"\b(?:over|above|more\s+than|greater\s+than|>=?)\s*(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d+)?)\b", norm_text)
-    if m_under:
-        limit_val = float(m_under.group(1))
+    m_ml_under = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:roopa\w*\s+|rupees?\s+|rs\.?\s+)?thazhe\b", norm_text)
+    m_ml_over = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:roopa\w*\s+|rupees?\s+|rs\.?\s+)?mukalil\b", norm_text)
+    if m_under or m_ml_under:
+        limit_val = float((m_under or m_ml_under).group(1))
         sql = "status = 'ACTIVE' AND price <= ?"
         params = (limit_val,)
         label = f"priced at or under ₹{limit_val:.2f}"
         order = "price ASC, title ASC"
-    elif m_over:
-        limit_val = float(m_over.group(1))
+    elif m_over or m_ml_over:
+        limit_val = float((m_over or m_ml_over).group(1))
         sql = "status = 'ACTIVE' AND price >= ?"
         params = (limit_val,)
         label = f"priced at or above ₹{limit_val:.2f}"
         order = "price DESC, title ASC"
-    elif "most expensive" in norm_text or "expensive books" in norm_text:
+    elif any(k in norm_text for k in ("most expensive", "expensive books", "vila koodiya", "high price")):
         sql = "status = 'ACTIVE' AND price > 0"
         params = ()
         label = "sorted by highest price"
         order = "price DESC, title ASC"
-    elif "cheapest" in norm_text:
+    elif any(k in norm_text for k in ("cheapest", "vila kuranja", "low price")):
         sql = "status = 'ACTIVE' AND price > 0"
         params = ()
         label = "sorted by lowest price"
@@ -2111,14 +2156,15 @@ def _handle_library_value() -> AssistantResponse:
 
 def _handle_books_by_author(raw_text: str, norm_text: str, ctx: ConversationContext) -> AssistantResponse:
     m = re.search(r"\b(?:books?\s+)?by\s+(.+?)\s*[?.!]*$", raw_text, re.IGNORECASE)
-    author = m.group(1).strip(" ?.,'\"") if m else re.sub(
+    raw_author = m.group(1).strip(" ?.,'\"") if m else re.sub(
         r"\b(?:books?|author|written|find|show|list|of|all|by)\b", " ", norm_text
     ).strip()
-    author = _clean_manglish_entity(author)
-    if not author:
+    if not raw_author:
         return AssistantResponse(reply="Tell me an author name, e.g. 'books by R.D. Sharma'.")
+    author = raw_author
+    rows = []
     try:
-        like = utils.like_pattern(author)
+        like = utils.like_pattern(raw_author)
         rows = [
             dict(r) for r in database.fetch_all(
                 "SELECT id, title, author, category, total_quantity, available_quantity, stock_no, price "
@@ -2127,6 +2173,20 @@ def _handle_books_by_author(raw_text: str, norm_text: str, ctx: ConversationCont
                 (like,),
             )
         ]
+        if not rows:
+            manglish_author = _clean_manglish_entity(raw_author)
+            if manglish_author and manglish_author.lower() != raw_author.lower():
+                like_ml = utils.like_pattern(manglish_author)
+                rows = [
+                    dict(r) for r in database.fetch_all(
+                        "SELECT id, title, author, category, total_quantity, available_quantity, stock_no, price "
+                        "FROM books WHERE status = 'ACTIVE' AND COALESCE(author, '') LIKE ? ESCAPE '\\' "
+                        "ORDER BY title ASC",
+                        (like_ml,),
+                    )
+                ]
+                if rows:
+                    author = manglish_author
     except database.DatabaseError:
         rows = []
     if not rows:
@@ -2243,24 +2303,7 @@ def _dispatch_nlu_intent(
             and not re.search(r"\bhistory\s+(?:of|for)\b|\b(?:student|borrowing|issue)\s+history\b", norm)
         ):
             return None
-        res = _handle_student_lookup(resolved_raw, norm)
-        code = _extract_student_code(resolved_raw)
-        if code:
-            st_hits = resolve_students(code, active_only=False, limit=1)
-            if st_hits:
-                ctx.last_student = st_hits[0]
-        else:
-            cleaned = re.sub(
-                r"\b(?:what|books|does|has|have|currently|issued|borrowed|pending|"
-                r"history|of|for|student|show|find|lookup|check|the|right|now|else)\b",
-                " ",
-                norm,
-            )
-            name_q = _clean_manglish_entity(" ".join(cleaned.split()).strip(" ?.,'\""))
-            if name_q:
-                st_hits = resolve_students(name_q, active_only=False, limit=2)
-                if len(st_hits) == 1:
-                    ctx.last_student = st_hits[0]
+        res = _handle_student_lookup(resolved_raw, norm, ctx=ctx)
         ctx.last_intent = "student_lookup"
         return res
     if intent == "recommendations":
@@ -2770,12 +2813,7 @@ def handle_query(text: str, context: ConversationContext | None = None) -> Assis
         or re.search(r"\bhistory\s+(?:of|for)\b|\b(?:student|borrowing|issue)\s+history\b", norm)
         or ("student" in tokens and _extract_student_code(resolved_raw) is not None)
     ):
-        res = _handle_student_lookup(resolved_raw, norm)
-        code = _extract_student_code(resolved_raw)
-        if code:
-            st_hits = resolve_students(code, active_only=False, limit=1)
-            if st_hits:
-                ctx.last_student = st_hits[0]
+        res = _handle_student_lookup(resolved_raw, norm, ctx=ctx)
         ctx.last_intent = "student_lookup"
         return res
 

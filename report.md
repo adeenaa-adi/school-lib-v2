@@ -536,3 +536,236 @@ An offline desktop application for managing school library operations built with
 
 ## R3-12. Dead badge helpers
 - Delete `make_badge` and `badge_in_cell` from `ui/theme.py` (zero callers; `BadgeDelegate` is used instead). `_BADGE_STYLES` stays.
+
+
+---
+
+# Round 4 — Full Parallel Codebase & Live Build Audit (24 Verified Bugs)
+
+**Date:** 2027-01-02  
+**Method:** 5 parallel read-only audit agents (Core & Build, Core Services, Backup & Excel, AI Assistant & ML, PySide6 UI) + live isolated Python/SQLite/PySide6/openpyxl reproduction + live PyInstaller one-folder build, isolated `.exe` smoke test, and Inno Setup 6 compilation.  
+**Assumed Load:** Single librarian on one Windows PC with up to tens of thousands of books, students, and issue records, plus background `QThreadPool` workers running imports, exports, backups, and AI replies.
+
+## Round 4 Summary Status Table
+
+| # | Severity | Issue | Primary File(s) | Status |
+|---|---|---|---|---|
+| R4-1 | Must fix | Backup restore fails when live DB is corrupted (`create_safety_backup` reads settings before `try`) | `services/backup_service.py` | Fixed & Verified |
+| R4-2 | Must fix | Restore accepts future `user_version`, missing `library_stats`, and hostile triggers; `initialize_database` accepts newer `user_version` | `services/backup_service.py`, `app/database.py` | Fixed & Verified |
+| R4-3 | Must fix | Importing a student sheet without Class or Division wipes those fields to `NULL` | `services/excel_service.py`, `services/student_service.py` | Fixed & Verified |
+| R4-4 | Must fix | `delete_student` with a `DAMAGED` book leaves `available_quantity` low; book/student writes & batch imports have check-then-write races | `services/student_service.py`, `services/book_service.py` | Fixed & Verified |
+| R4-5 | Must fix | `ReturnBookPage` keeps stale hidden selection & enabled Confirm Return button after clicking "Overdue Only" | `ui/return_book_page.py` | Fixed & Verified |
+| R4-6 | Must fix | `StudentsPage` silently sorts by `status` on load due to negative `-1` sort index | `ui/table_helpers.py`, `ui/students_page.py` | Fixed & Verified |
+| R4-7 | Must fix | Books search box advertises `stock no` but `book_service.get_books()` never searches `stock_no` | `services/book_service.py`, `ui/books_page.py` | Fixed & Verified |
+| R4-8 | Must fix | `dashboard_summary()["unique_titles"]` counts `INACTIVE` books while `total_books`/`available_books` count only `ACTIVE` | `services/report_service.py` | Fixed & Verified |
+| R4-9 | Must fix | Excel exports emit live `<f>` formulas in headers/metadata and leave `+`/`-`/`@`/`\t`/`\r` cells unguarded | `services/excel_service.py` | Fixed & Verified |
+| R4-10 | Must fix | Unvalidated `ollama_url` allows `file://`, remote SSRF, system proxy hijacking, and unbounded response reads | `services/local_llm_service.py` | Fixed & Verified |
+| R4-11 | Must fix | Assistant crashes on Clear during AI reply (`RuntimeError`), huge book quantities (`OverflowError`), and `null` AI tool args (`TypeError`); `stage_add_book` mangles titles containing `"by"` | `ui/assistant_drawer.py`, `services/local_llm_service.py` | Fixed & Verified |
+| R4-12 | Must fix | Assistant mangles normal Indian/English names (`Nikhil`/`Sunil`/`Vishnu`/`Civil Engineering`/`Claude Shannon`), forgets `ctx.last_student` on name lookups, and fails Manglish price & polite write queries | `services/assistant_service.py` | Fixed & Verified |
+| R4-13 | Must fix | Retired worker threads leak SQLite connections in strong `_all_conns` set; `_thread_conn()` generation-stamping race with `close_connections()` | `app/database.py` | Fixed & Verified |
+| R4-14 | Must fix | `QLabel` and `QMessageBox` default to `Qt.AutoText`, causing HTML/rich-text injection and collapsed newlines | `ui/theme.py`, `ui/assistant_drawer.py`, `ui/main_window.py`, `ui/students_page.py`, `ui/issue_book_page.py`, `ui/return_book_page.py`, `ui/promotion_dialogs.py` | Fixed & Verified |
+| R4-15 | Should fix | Exported spreadsheets cannot be re-imported (header on Row 5 vs Row 1); Excel formula errors (`#REF!`, `#VALUE!`, `#N/A`) import silently as `0`/blank; 0-sheet/Chartsheet crashes `_open_workbook()` | `services/excel_service.py` | Fixed & Verified |
+| R4-16 | Should fix | Reports, Ollama checks, large Excel exports, and Year-End Promotion backup/preview block the UI main thread | `ui/reports_page.py`, `ui/settings_page.py`, `ui/books_page.py`, `ui/students_page.py`, `ui/promotion_dialogs.py` | Fixed & Verified |
+| R4-17 | Should fix | Timestamped same-day returns fail CHECK constraint; `ReportsPage` debounce timer wipes switched report; inline Return borrows another row's date/remarks; `reload_after_restore()` leaves stale mode badge | `services/issue_service.py`, `ui/reports_page.py`, `ui/return_book_page.py`, `ui/main_window.py` | Fixed & Verified |
+| R4-18 | Should fix | Missing SQLite indexes (`idx_issues_active_book`, `idx_students_code_upper`), `report_students` ignores `students_fts`, and `PRAGMA optimize` is never run | `database/schema.sql`, `app/database.py`, `services/report_service.py` | Fixed & Verified |
+| R4-19 | Should fix | Three existing DB tests are vacuous/incomplete; zero tests for `quick_check()`, R4 regressions, and non-assistant UI screens | `tests/test_database.py`, `tests/test_round4_regressions.py` | Fixed & Verified |
+| R4-20 | Nice to have | Dead code (`LogoLabel`, unused QSS, `NAV_ITEMS`, unused `MainWindow` properties, dead `IssueBookPage` widgets, `find_by_normalized_key`), duplicate `idx_students_code` index, and duplicate backup/report/assistant helpers | `ui/theme.py`, `ui/main_window.py`, `ui/table_helpers.py`, `ui/issue_book_page.py`, `services/book_service.py`, `services/backup_service.py`, `services/report_service.py`, `services/assistant_service.py`, `database/schema.sql` | Fixed & Verified |
+| R4-21 | Must fix | Frozen `.exe` fails to start when `logs` folder or log file cannot be opened (uncaught `OSError` in `_setup_logging()`) | `main.py` | Fixed & Verified |
+| R4-22 | Should fix | `build_exe.bat` masks Inno Setup `ISCC.exe` failures and still exits `0` | `build_exe.bat` | Fixed & Verified |
+| R4-23 | Should fix | Build bundles 54+ MB of unused Qt modules, duplicate OpenSSL DLLs, and ambient `lxml`; `school_library_management.spec` omits `et_xmlfile` | `school_library_management.spec`, `school_library_management_onefile.spec` | Fixed & Verified |
+| R4-24 | Should fix | `installer.iss` omits `SetupIconFile` and `PrivilegesRequiredOverridesAllowed=dialog`; `README.md` filename mismatches; minor `.bat` cleanup | `installer.iss`, `README.md`, `build_exe.bat`, `build_onefile.bat` | Fixed & Verified |
+
+*(Note: `package.json`, `opencode.json`, and `package-lock.json` are intentionally left intact because they are used for the local OpenCode/ponytail tooling in this workspace.)*
+
+---
+
+## Round 4 Detailed Bugs & Fix Plans
+
+### R4-1. Backup restore fails when the live database is corrupted (Must fix)
+- **Location:** `services/backup_service.py:L83-L106`
+- **Root cause:** `create_safety_backup()` calls `utils.get_setting("backup_path", "")` before entering any `try/except`, and `backup_database()` writes `last_backup_at` to the dying live DB.
+- **Verified repro:** Overwrite live `library.db` with invalid bytes, then call `backup_service.restore_database(good_bk)` -> fails with `DatabaseError: Could not open database: file is not a database`.
+- **Fix:** Add `get_backup_dir()` wrapping `utils.get_setting("backup_path", "")` in `try/except database.DatabaseError` (falling back to `config.BACKUPS_DIR`). Extract `_sqlite_backup_atomic(dest)` with `.tmp` + `os.replace`, add `update_metadata: bool = True` to `backup_database()`, and catch `(ServiceError, database.DatabaseError)` in `create_safety_backup()`.
+- **Verification:** `pytest tests/test_backup_service.py` + `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-2. Restore accepts future/malformed/hostile SQLite files; `initialize_database()` accepts newer `user_version` (Must fix)
+- **Location:** `services/backup_service.py:L221-L242`, `app/database.py:L166-L195`
+- **Root cause:** `restore_database()` opens `backup_path` read-write and checks only 5 table names. `initialize_database()` never rejects `user_version > SCHEMA_VERSION`.
+- **Verified repro:** A backup with `PRAGMA user_version = 99`, dropped `library_stats`, and a hidden `AFTER INSERT ON settings` trigger passed restore, executed the trigger (`PWNED` logged), and crashed `dashboard_summary()`.
+- **Fix:** Reject `books_exists and version > SCHEMA_VERSION` in `initialize_database()`. Open backup via read-only immutable URI (`?mode=ro&immutable=1`), validate `user_version <= SCHEMA_VERSION`, verify required baseline columns (and v7+ tables when `user_version >= 7`), reject any views, and allowlist only known app triggers.
+- **Verification:** `pytest tests/test_database.py tests/test_backup_service.py tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-3. Importing a student sheet without Class or Division wipes those fields (Must fix)
+- **Location:** `services/excel_service.py:L256-L315`, `services/student_service.py:L255-L285`
+- **Root cause:** `import_students()` always emits `class_name=""` and `division=""` when those columns are absent, and `import_students_batch()` unconditionally overwrites DB values with `None`.
+- **Verified repro:** Import `["Student ID", "Student Name"]` for existing student `STU001` (`10`, `A`) -> `class_name=None, division=None`.
+- **Fix:** Pass `has_class` and `has_division` flags from `import_students()` and keep existing DB values when absent.
+- **Verification:** `pytest tests/test_excel_service.py tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-4. `delete_student` with a `DAMAGED` book leaves `available_quantity` low; book/student writes can race (Must fix)
+- **Location:** `services/student_service.py:L150-L170`, `services/student_service.py:L213-L295`, `services/book_service.py:L164-L245`, `services/book_service.py:L305-L450`
+- **Root cause:** `delete_student()` deletes `DAMAGED` rows without recomputing `books.available_quantity`. `update_book()`, `delete_book()`, `delete_student()`, and both batch imports perform read-checks outside `database.transaction()`.
+- **Verified repro:** Issue copy of book (`total=2, avail=1`), `mark_damaged`, `delete_student` -> `total=2, avail=1, unavailable_rows=0`.
+- **Fix:** Move each read-check-write inside a single `with database.transaction() as conn:` block, and recompute `available_quantity` for books whose `DAMAGED` rows are deleted in `delete_student()`.
+- **Verification:** `pytest tests/test_student_service.py tests/test_book_service.py tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-5. `ReturnBookPage` keeps stale hidden selection after clicking "Overdue Only" (Must fix)
+- **Location:** `ui/return_book_page.py:L318-L320`, `ui/return_book_page.py:L345-L373`
+- **Root cause:** `self.model.set_rows()` resets view selection without emitting `selectionChanged`, leaving `selected_issue` and `return_button` enabled.
+- **Verified repro:** Select `NonOverdue`, click "Overdue Only" -> `visible_rows=1, selected_book='NonOverdue', btn_enabled=True`.
+- **Fix:** Reset `self.selected_issue = None`, disable `self.return_button`, and call `self._clear_detail()` at the start of `_apply_rows()`.
+- **Verification:** Offscreen PySide6 test in `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-6. `StudentsPage` silently sorts by `status` on load due to `-1` sort index (Must fix)
+- **Location:** `ui/table_helpers.py:L59-L67`, `ui/table_helpers.py:L131-L143`, `ui/students_page.py:L408-L413`
+- **Root cause:** `header.setSortIndicator(-1, ...)` calls `DictTableModel.sort(-1, ...)`, storing `_sort_col = -1`. In `_sort_key`, `keys[-1]` indexes `"status"`.
+- **Verified repro:** Load Students with `Status: All` -> `_sort_col=-1`, order `['Meera', 'Rahul', 'Aaron']` (`ACTIVE` before `INACTIVE`).
+- **Fix:** In `DictTableModel.sort()`, if `column < 0`, set `self._sort_col = None` and return. Guard `0 <= col < len(keys)` in `StudentsPage._sort_key()`.
+- **Verification:** Offscreen PySide6 test in `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-7. Books search box promises stock number search but never searches `stock_no` (Must fix)
+- **Location:** `services/book_service.py:L30-L60`, `ui/books_page.py:L207`
+- **Root cause:** `books_fts` and short-query `LIKE` only search `title`, `author`, `category`.
+- **Verified repro:** Add book with `stock_no='STK-001'`, call `book_service.get_books(search='STK-001')` -> `0` results.
+- **Fix:** Include `OR b.stock_no LIKE ? ESCAPE '\\'` in both the FTS and short-query `LIKE` branches of `book_service.get_books()`.
+- **Verification:** `pytest tests/test_book_service.py tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-8. `dashboard_summary()["unique_titles"]` counts `INACTIVE` books (Must fix)
+- **Location:** `services/report_service.py:L37-L40`
+- **Root cause:** Query omits `WHERE status = 'ACTIVE'`, unlike `library_stats`.
+- **Verified repro:** 1 active book (qty 2) + 1 inactive book (qty 5) -> `total_books=2, unique_titles=2`.
+- **Fix:** Filter `WHERE status = 'ACTIVE'` in `unique_titles`.
+- **Verification:** `pytest tests/test_report_service.py tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-9. Excel exports emit live `<f>` formulas in headers/metadata and leave `+`/`-`/`@` cells unguarded (Must fix)
+- **Location:** `services/excel_service.py:L329-L360`, `services/excel_service.py:L508-L555`
+- **Root cause:** Metadata/title/header cells don't set `data_type = "s"`, and data cells only guard leading `=`, missing `+`, `-`, `@`, `\t`, `\r` and leading whitespace.
+- **Verified repro:** `school_name='=HYPERLINK("http://evil","Click")'` and title `'+cmd|calc'` -> live `<f>` tag in `sheet1.xml` (`True`), `quotePrefix` (`False`).
+- **Fix:** Route all title, metadata, header, and data cells through `_safe_cell()` setting `data_type = "s"` and `quotePrefix = True` on formula-like prefixes.
+- **Verification:** XML inspection test in `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-10. Unvalidated `ollama_url` allows `file://`, remote SSRF, proxy hijacking, and unbounded reads (Must fix)
+- **Location:** `services/local_llm_service.py:L249-L290`
+- **Root cause:** `_http_json()` calls `urllib.request.urlopen()` directly with no scheme/host validation, no response size cap, and default proxy handling.
+- **Fix:** Add `_validate_ollama_url()` restricting to `http`/`https` on loopback (`localhost`, `127.0.0.1`, `::1`), bypass system proxies with `ProxyHandler({})`, and cap response reads at 2 MB.
+- **Verification:** Unit tests in `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-11. Assistant crashes on Clear during AI reply, huge quantities, and `null` AI tool args; title mangling (Must fix)
+- **Location:** `ui/assistant_drawer.py:L149`, `ui/assistant_drawer.py:L520-L615`, `services/local_llm_service.py:L304-L410`, `services/local_llm_service.py:L515-L522`
+- **Verified repros:**
+  - `clear_chat()` + `DeferredDelete` -> `_remove_widget(thinking)` raises `RuntimeError: Internal C++ object (PySide6.QtWidgets.QFrame) already deleted`.
+  - `add book Test qty 9999999999` -> `_ConfirmationCard` raises `OverflowError`.
+  - `_execute_tool("get_stock", {"threshold": None}, ctx)` -> `TypeError`.
+  - `_execute_tool("stage_add_book", {"title": "Stand by Me", ...}, ctx)` -> staged `title='Stand'`.
+- **Fix:** Guard `submit_query()` while busy, add `_query_gen` and `_is_valid()` checks in `_finish`/`_error`/`_remove_widget`; clamp `QSpinBox` quantity and `price`; safely coerce non-dict/`None` tool args, construct `PendingAction` directly for `stage_add_book`/`stage_add_student`, use `raw_decode` in `_parse_fallback_tool_call()`, and catch `(TypeError, AttributeError)` in `ask_with_fallback()`.
+- **Verification:** Tests in `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-12. Assistant mangles Indian/English names, forgets name-based `ctx.last_student`, fails Manglish/polite queries (Must fix)
+- **Location:** `services/assistant_service.py:L423-L456`, `L790-L810`, `L1766-L1792`, `L2535-L2545`, `L2674-L2687`
+- **Verified repros:**
+  - `_clean_manglish_entity`: `Nikhil -> Nikh`, `Sunil -> Sun`, `Vishnu -> Vish`, `Civil Engineering -> Civ Engineering`, `Claude Shannon -> Cla Shannon`.
+  - `what books does STU002 have` then `what books does Rahul have` -> `ctx.last_student` stays `STU002`.
+  - `300 roopakku thazhe ulla books` -> `"I couldn't find..."`.
+  - `add a new book Clean Code` -> `title='new book Clean Code'`.
+- **Fix:** Try unstripped entity lookup first and strip Manglish suffixes only as fallback; pass `ctx` into `_handle_student_lookup()` to always update `ctx.last_student`; add Manglish price patterns; strip full leading command phrases via regex in add-book/add-student handlers.
+- **Verification:** Tests in `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-13. Retired worker threads leak SQLite connections; generation-stamping race (Must fix)
+- **Location:** `app/database.py:L21-L105`
+- **Verified repro:** 5 short-lived threads calling `fetch_value('SELECT 1')` leave `len(database._all_conns) == 5` after join. `_thread_conn()` re-reads `_conn_generation` *after* `sqlite3.connect()`.
+- **Fix:** Wrap connections in weak-referenced `_ConnHolder` objects inside `weakref.WeakSet()` with `__del__` closing the handle. Snapshot `open_gen` and `target_path` before `sqlite3.connect()` and discard/retry if changed before registration.
+- **Verification:** Multi-thread test in `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-14. `QLabel` and `QMessageBox` default to `Qt.AutoText` (Must fix)
+- **Location:** `ui/theme.py:L712-L789`, `ui/assistant_drawer.py`, `ui/main_window.py`, `ui/students_page.py`, `ui/issue_book_page.py`, `ui/return_book_page.py`, `ui/promotion_dialogs.py`
+- **Verified repro:** `QLabel("<b>Bold</b>").textFormat() == TextFormat.AutoText`.
+- **Fix:** Call `setTextFormat(Qt.PlainText)` inside `_style_message_box()` and on dynamic user-data `QLabel` widgets.
+- **Verification:** Offscreen PySide6 test in `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-15. Exported Excel cannot be re-imported; formula errors import silently as `0`; 0-sheet/Chartsheet crash (Should fix)
+- **Location:** `services/excel_service.py:L99-L295`, `L557-L575`
+- **Verified repro:** Re-importing `export_books()` output yields `imported=0, updated=0, skipped=3`. Row with `#REF!`, `#VALUE!`, `#N/A` imports as `imported=1, errors=0, qty=0, price=0.0`.
+- **Fix:** Scan rows 1–10 in `_header_map()` for expected headers (and select preferred `"Books"`/`"Students"` sheet in `_open_workbook()`, handling 0 sheets / Chartsheets safely). Detect Excel error tokens before `_cell()` swallows them and record row errors.
+- **Verification:** Tests in `tests/test_excel_service.py` and `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-16. Reports, Ollama checks, large exports, and Promotion wizard block the UI main thread (Should fix)
+- **Location:** `ui/reports_page.py`, `ui/settings_page.py`, `ui/books_page.py`, `ui/students_page.py`, `ui/promotion_dialogs.py`
+- **Fix:** Dispatch report generation (with monotonic request counter), Ollama model refresh/connection test, and unbounded Excel export fetches via `run_worker()`; `YearEndPromotionWizard._run_promotion` disables `run_btn`, shows a wait cursor, and catches `DatabaseError` while remaining synchronous to preserve the modal dialog/test contract. Cache `_full_plan` in `YearEndPromotionWizard` and update toggled rows in place. Pass `self.main_window or self` in `SettingsPage._restore_backup()`.
+- **Verification:** Offscreen PySide6 smoke check + full pytest suite.
+- **Status:** Fixed & Verified
+
+### R4-17. Timestamped same-day returns fail; stale UI state in Reports/Return/MainWindow (Should fix)
+- **Location:** `services/issue_service.py:L119-L136, L237-L246`, `ui/reports_page.py`, `ui/return_book_page.py`, `ui/main_window.py`
+- **Verified repro:** Returning `'2026-07-01 10:30:00'` on `'2026-07-01'` fails with `ServiceError: Quantity limits prevent this action.`.
+- **Fix:** Handle same-day timestamped `issue_date` in `return_book()` and fix `_friendly_issue_error()`; stop `_student_search_timer` and guard report type in `ReportsPage._search_students()`; use today/blank remarks for inline returns of unselected rows in `ReturnBookPage._return()`; call `assistant_drawer.refresh_mode_badge()` in `reload_after_restore()`; clear `ai_status_label` in `SettingsPage.refresh()`.
+- **Verification:** Tests in `tests/test_round4_regressions.py`.
+- **Status:** Fixed & Verified
+
+### R4-18. Missing SQLite indexes, `report_students` ignoring FTS, and no `PRAGMA optimize` (Should fix)
+- **Location:** `database/schema.sql`, `app/database.py`, `services/report_service.py`
+- **Fix:** Add `idx_issues_active_book` partial index and `idx_students_code_upper` expression index; drop duplicate `idx_students_code`; run `PRAGMA optimize(0x10002)` in `initialize_database()`; delegate `report_students` to `student_service.get_students()`.
+- **Verification:** `pytest tests/test_database.py tests/test_report_service.py -q`.
+- **Status:** Fixed & Verified
+
+### R4-19. Vacuous existing DB tests and missing regression tests (Should fix)
+- **Location:** `tests/test_database.py`, `tests/test_round4_regressions.py`
+- **Fix:** Fix `test_check_integrity_on_missing_db`, `_MigrationTestBase._make_db` / `test_migrate_v7_to_v8_preserves_existing_data`, and `test_merge_stress_with_active_over_total`; add `quick_check()` tests; add `tests/test_round4_regressions.py` covering R4-1 through R4-18 and R4-21.
+- **Verification:** `pytest -q`.
+- **Status:** Fixed & Verified
+
+### R4-20. Dead code, duplicate index, and duplicate helpers (Nice to have)
+- **Locations:** `ui/theme.py`, `ui/main_window.py`, `ui/table_helpers.py`, `ui/issue_book_page.py`, `services/book_service.py`, `services/backup_service.py`, `services/report_service.py`, `services/assistant_service.py`, `database/schema.sql`
+- **Fix:** Remove `LogoLabel`, unused QSS blocks (keeping `#dangerButton`/`#ghostButton` used by `ui/promotion_dialogs.py`), `NAV_ITEMS`, unused `MainWindow` properties, unused `_BUTTON_STYLES`/`rows()`, hidden compatibility widgets in `IssueBookPage`, `find_by_normalized_key()`, duplicate `idx_students_code`, unused `lead`/`trail` in `normalize_query()`; merge `_sqlite_backup_atomic()`, `_issue_query()`, and `_format_issue_export_rows()`.
+- **Verification:** Full pytest suite + offscreen UI instantiation.
+- **Status:** Fixed & Verified
+
+### R4-21. Frozen `.exe` fails to start if `logs` folder/file cannot be opened (Must fix)
+- **Location:** `main.py:L20-L38`
+- **Verified repro:** Blocking `%LOCALAPPDATA%\School Library Management System\logs` prevents DB creation and crashes startup with uncaught `OSError`.
+- **Fix:** Wrap `log_dir.mkdir(...)` and `logging.FileHandler(...)` in `try/except OSError`, falling back to `NullHandler()` (frozen) or `StreamHandler(sys.stderr)` (unfrozen).
+- **Verification:** Unit test + live frozen `.exe` smoke test with blocked `logs` file.
+- **Status:** Fixed & Verified
+
+### R4-22. `build_exe.bat` masks Inno Setup installer failures (Should fix)
+- **Location:** `build_exe.bat:L105-L120`
+- **Fix:** Print `[ERROR] Installer build failed.`, `pause`, and `exit /b 1` on `ISCC` errorlevel 1.
+- **Verification:** Script inspection.
+- **Status:** Fixed & Verified
+
+### R4-23. Build bundles 54+ MB of unused Qt modules, duplicate OpenSSL DLLs, ambient `lxml`; spec drift (Should fix)
+- **Location:** `school_library_management.spec`, `school_library_management_onefile.spec`
+- **Fix:** Add `et_xmlfile` hidden imports to one-folder spec; exclude `lxml`, `PySide6.QtNetwork`, `QtQml`, `QtQuick`, `QtPdf`, `QtOpenGL`, `QtVirtualKeyboard`; filter unused Qt binaries/translations and duplicate `libcrypto-3-x64.dll`/`libssl-3-x64.dll`; remove unused `block_cipher = None`.
+- **Verification:** Live PyInstaller rebuild + `_internal/` size check + isolated `.exe` smoke test.
+- **Status:** Fixed & Verified
+
+### R4-24. Installer icon, non-admin override, README filename, minor `.bat` cleanup (Should fix)
+- **Location:** `installer.iss`, `README.md:L21`, `build_exe.bat`, `build_onefile.bat`
+- **Fix:** Add `SetupIconFile=assets\icons\app_icon.ico` and `PrivilegesRequiredOverridesAllowed=dialog` to `installer.iss`; align filename in `README.md` to `SchoolLibraryManagement_Setup_1.0.1.exe`; add `ml` to `__pycache__` cleanup in both `.bat` files; remove duplicate `(%%~zf)` in `build_onefile.bat`.
+- **Verification:** Live `ISCC.exe installer.iss` compilation.
+- **Status:** Fixed & Verified
+
+---
+
+## Round 4 Final Verification Summary
+
+- **Full test suite:** `pytest -q` -> **356 passed** in 73.47s (0 failed, 0 errors, including all `slow` tests, `test_database.py` fixes, `test_promotion_ui.py`, and `tests/test_round4_regressions.py`).
+- **PyInstaller one-folder build (`school_library_management.spec`):** Succeeded — shrunk from **129.7 MB (200 files)** to **66.5 MB (64 files)** after excluding `lxml` and unused Qt modules/translations and dropping duplicate OpenSSL DLLs.
+- **Live `.exe` smoke tests (isolated `LOCALAPPDATA`, offscreen Qt):**
+  - Normal startup: running cleanly, created `library.db` (`user_version = 8`).
+  - Blocked `logs` folder (`R4-21`): running cleanly, created `library.db` with no crash.
+- **Inno Setup 6 installer (`installer.iss`):** Compiled cleanly (`SchoolLibraryManagement_Setup_1.0.1.exe`, **22.53 MB**, down from **38.46 MB**) with `SetupIconFile=assets\icons\app_icon.ico` and `PrivilegesRequiredOverridesAllowed=dialog`.

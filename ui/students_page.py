@@ -170,6 +170,7 @@ class StudentHistoryDialog(QDialog):
             f"{student.get('name')}  ·  {student.get('student_code')}  ·  "
             f"Class {student.get('class_name') or '-'} {student.get('division') or ''}"
         )
+        heading.setTextFormat(Qt.PlainText)
         heading.setObjectName("sectionTitle")
         layout.addWidget(heading)
 
@@ -413,7 +414,7 @@ class StudentsPage(QWidget):
     @staticmethod
     def _sort_key(st: dict, col: int):
         keys = ("student_code", "name", "class_name", "division", "status")
-        if col < len(keys):
+        if 0 <= col < len(keys):
             return (st.get(keys[col]) or "").lower()
         return ""
 
@@ -512,13 +513,11 @@ class StudentsPage(QWidget):
     def _export_excel(self):
         status_map = {"Status: Active": "ACTIVE", "Status: Inactive": "INACTIVE"}
         status = status_map.get(self.status_filter.currentText())
-        try:
-            students = student_service.get_students(
-                search=self.search_input.text(), status=status
-            )
-        except ServiceError as exc:
-            theme.show_error(self, str(exc))
-            return
+        search = self.search_input.text()
+
+        def _do_export():
+            students = student_service.get_students(search=search, status=status)
+            return excel_service.export_students(students)
 
         def on_ok(path):
             theme.show_success(
@@ -528,4 +527,4 @@ class StudentsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self.main_window or self, excel_service.export_students, on_ok, on_err, students)
+        run_worker(self.main_window or self, _do_export, on_ok, on_err)

@@ -247,17 +247,45 @@ def is_local_ai_enabled() -> bool:
     return cfg["ai_mode"] == "ollama" and bool(cfg["ollama_model"])
 
 
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_ALLOWED_OLLAMA_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _validate_ollama_url(url: str) -> str:
+    """Restrict local AI HTTP requests to loopback http/https endpoints."""
+    cleaned = (url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Ollama URL must use http:// or https:// on localhost (127.0.0.1).")
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_OLLAMA_HOSTS:
+        raise ValueError(
+            "Ollama URL must point to a local loopback host (localhost, 127.0.0.1, or ::1)."
+        )
+    return cleaned
+
+
 def _http_json(url: str, payload: dict | None = None, timeout: float = 5.0) -> dict:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in _ALLOWED_OLLAMA_HOSTS:
+        raise ValueError(
+            "Ollama URL must use http:// or https:// on localhost (127.0.0.1)."
+        )
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    # Bypass system HTTP proxies so localhost Ollama works on proxied school PCs.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+        if len(raw) > _MAX_RESPONSE_BYTES:
+            raise ValueError("Response from local AI server exceeded maximum allowed size.")
+        return json.loads(raw.decode("utf-8"))
 
 
 def list_models(base_url: str | None = None, timeout: float = 3.0) -> list[str]:
     """Fetch installed model names from a local Ollama server."""
-    url = (base_url or get_ai_config()["ollama_url"]).strip().rstrip("/")
+    url = _validate_ollama_url(base_url or get_ai_config()["ollama_url"])
     data = _http_json(f"{url}/api/tags", timeout=timeout)
     return [str(m.get("name", "")) for m in data.get("models", []) if m.get("name")]
 
@@ -301,7 +329,7 @@ def _execute_tool(
 
     Returns ``(json_payload, rich_response, is_stage_action)``.
     """
-    a = args or {}
+    a = args if isinstance(args, dict) else {}
     cls = str(a.get("class_name") or "").strip()
     div = str(a.get("division") or "").strip()
     scope = f" class {cls}" + (f" {div}" if div else "") if cls else ""
@@ -338,12 +366,16 @@ def _execute_tool(
         if a.get("out_of_stock"):
             res = assistant_service._handle_stock(out_of_stock=True, norm_text="out of stock")
         else:
-            thr = int(a.get("threshold", assistant_service.DEFAULT_LOW_STOCK))
+            raw_thr = a.get("threshold")
+            try:
+                thr = int(raw_thr) if raw_thr is not None else assistant_service.DEFAULT_LOW_STOCK
+            except (ValueError, TypeError):
+                thr = assistant_service.DEFAULT_LOW_STOCK
             res = assistant_service._handle_stock(out_of_stock=False, norm_text=f"low stock under {thr}")
         return _compact_response_payload(res), res, False
     if name == "get_student":
         q = str(a.get("query") or "").strip()
-        res = assistant_service._handle_student_lookup(q, f"student {q.lower()}")
+        res = assistant_service._handle_student_lookup(q, f"student {q.lower()}", ctx=ctx)
         return _compact_response_payload(res), res, False
     if name == "list_students":
         prefix = "inactive students" if a.get("inactive") else "list students"
@@ -363,32 +395,50 @@ def _execute_tool(
         res = assistant_service._handle_return_intent(raw_cmd)
         return _compact_response_payload(res), res, True
     if name == "stage_add_book":
-        parts = ["add book"]
-        if a.get("title"):
-            parts.append(str(a["title"]).strip())
-        if a.get("author"):
-            parts.extend(["by", str(a["author"]).strip()])
-        if a.get("category"):
-            parts.extend(["category", str(a["category"]).strip()])
-        if a.get("quantity") is not None:
-            parts.extend(["qty", str(a["quantity"])])
-        if a.get("price") is not None:
-            parts.extend(["price", str(a["price"])])
-        if a.get("stock_no"):
-            parts.extend(["stock", str(a["stock_no"]).strip()])
-        res = assistant_service._handle_add_book_intent(" ".join(parts), prefix_tokens=2)
+        title = str(a.get("title") or "").strip()
+        raw_qty = a.get("quantity")
+        try:
+            qty = max(0, min(1_000_000, int(raw_qty))) if raw_qty is not None else 1
+        except (ValueError, TypeError):
+            qty = 1
+        raw_price = a.get("price")
+        try:
+            price = max(0.0, min(999999.99, float(raw_price))) if raw_price is not None else 0.0
+        except (ValueError, TypeError):
+            price = 0.0
+        fields = {
+            "title": title,
+            "author": str(a.get("author") or "").strip(),
+            "category": str(a.get("category") or "").strip(),
+            "total_quantity": qty,
+            "price": price,
+            "stock_no": str(a.get("stock_no") or "").strip(),
+        }
+        summary = f"Add book: {title}" if title else "Quick Add New Book"
+        res = AssistantResponse(
+            reply="Review or edit the book details below, then click Confirm.",
+            pending_action=assistant_service.PendingAction(
+                kind="add_book", summary=summary, fields=fields
+            ),
+        )
         return _compact_response_payload(res), res, True
     if name == "stage_add_student":
-        parts = ["add student"]
-        if a.get("student_code"):
-            parts.append(str(a["student_code"]).strip())
-        if a.get("name"):
-            parts.append(str(a["name"]).strip())
-        if a.get("class_name"):
-            parts.extend(["class", str(a["class_name"]).strip()])
-        if a.get("division"):
-            parts.append(str(a["division"]).strip())
-        res = assistant_service._handle_add_student_intent(" ".join(parts), prefix_tokens=2)
+        code = str(a.get("student_code") or "").strip().upper()
+        st_name = str(a.get("name") or "").strip()
+        fields = {
+            "student_code": code,
+            "name": st_name,
+            "class_name": str(a.get("class_name") or "").strip(),
+            "division": str(a.get("division") or "").strip().upper(),
+        }
+        label = f"{st_name} ({code})" if (st_name and code) else (st_name or code)
+        summary = f"Add student: {label}" if label else "Quick Add New Student"
+        res = AssistantResponse(
+            reply="Review or edit the student details below, then click Confirm.",
+            pending_action=assistant_service.PendingAction(
+                kind="add_student", summary=summary, fields=fields
+            ),
+        )
         return _compact_response_payload(res), res, True
 
     return {"error": f"Unknown tool: {name}"}, None, False
@@ -398,15 +448,20 @@ def _parse_fallback_tool_call(content: str) -> dict[str, Any] | None:
     """Parse a JSON tool-call block if a small model didn't use native tool_calls."""
     if not content or "{" not in content:
         return None
-    m = re.search(r"\{.*\"tool\"\s*:\s*\"([^\"]+)\".*\}", content, re.DOTALL)
-    if not m:
-        return None
-    try:
-        obj = json.loads(m.group(0))
-        if isinstance(obj, dict) and "tool" in obj:
-            return {"name": obj["tool"], "arguments": obj.get("arguments") or {}}
-    except ValueError:
-        return None
+    decoder = json.JSONDecoder()
+    pos = content.find("{")
+    while pos != -1:
+        try:
+            obj, _end = decoder.raw_decode(content, pos)
+            if isinstance(obj, dict) and isinstance(obj.get("tool"), str):
+                args = obj.get("arguments")
+                return {
+                    "name": obj["tool"],
+                    "arguments": args if isinstance(args, dict) else {},
+                }
+        except ValueError:
+            pass
+        pos = content.find("{", pos + 1)
     return None
 
 
@@ -518,5 +573,5 @@ def ask_with_fallback(
         return assistant_service.handle_query(query, context=context), "offline"
     try:
         return ask_local_llm(query, context=context), "ollama"
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError):
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError, AttributeError):
         return assistant_service.handle_query(query, context=context), "offline"

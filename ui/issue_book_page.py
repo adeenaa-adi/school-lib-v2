@@ -162,11 +162,6 @@ class IssueBookPage(QWidget):
         )
         tw.addWidget(self.student_table)
         v.addWidget(table_wrap, 1)
-
-        # Compatibility attributes (hidden; summary is shown in Step 3 strip).
-        self.student_card = QWidget()
-        self.student_card.setVisible(False)
-        self.student_card_label = QLabel("No student selected.")
         return frame
 
     # -- Book panel --------------------------------------------------------
@@ -243,11 +238,6 @@ class IssueBookPage(QWidget):
         )
         tw.addWidget(self.book_table)
         v.addWidget(table_wrap, 1)
-
-        # Compatibility attributes (hidden; summary is shown in Step 3 strip).
-        self.book_card = QWidget()
-        self.book_card.setVisible(False)
-        self.book_card_label = QLabel("No book selected.")
         return frame
 
     # -- Details confirmation panel ----------------------------------------
@@ -346,11 +336,6 @@ class IssueBookPage(QWidget):
         row.addLayout(btn_box)
         v.addLayout(row)
 
-        self.warning_label = QLabel("")
-        self.warning_label.setObjectName("hintLabel")
-        self.warning_label.setVisible(False)
-        v.addWidget(self.warning_label)
-
         return frame
 
     @staticmethod
@@ -386,8 +371,6 @@ class IssueBookPage(QWidget):
         self._selected_pending = 0
         self.student_selected_pill.setVisible(False)
         self.book_selected_pill.setVisible(False)
-        self.student_card_label.setText("No student selected.")
-        self.book_card_label.setText("No book selected.")
         today = QDate.currentDate()
         self.issue_date.setDate(today)
         self.due_date.setDate(today.addDays(self.default_due_days))
@@ -408,7 +391,6 @@ class IssueBookPage(QWidget):
         self.selected_student = None
         self._selected_pending = 0
         self.student_selected_pill.setVisible(False)
-        self.student_card_label.setText("No student selected.")
         self._update_issue_enabled()
 
     def _reload_books(self):
@@ -423,7 +405,6 @@ class IssueBookPage(QWidget):
         self.book_model.set_rows(self._books)
         self.selected_book = None
         self.book_selected_pill.setVisible(False)
-        self.book_card_label.setText("No book selected.")
         self._update_issue_enabled()
 
     # -- Selection handlers ------------------------------------------------
@@ -444,9 +425,6 @@ class IssueBookPage(QWidget):
             logger.exception("Failed to load pending count")
             pending = 0
         self._selected_pending = pending
-        self.student_card_label.setText(
-            f"Name: {st.get('name')} ({st.get('student_code')}) · Pending: {pending}"
-        )
         self.student_selected_pill.setVisible(True)
         self._update_issue_enabled()
 
@@ -459,10 +437,6 @@ class IssueBookPage(QWidget):
             self._update_issue_enabled()
             return
         self.selected_book = self._books[row]
-        b = self.selected_book
-        self.book_card_label.setText(
-            f"Title: {b.get('title')} · Available: {b.get('available_quantity', 0)}"
-        )
         self.book_selected_pill.setVisible(True)
         self._update_issue_enabled()
 
@@ -499,6 +473,8 @@ class IssueBookPage(QWidget):
             )
             self.summary_book_icon.setPixmap(icons.svg_pixmap("books", "#94A3B8", 15))
 
+        self.summary_student_label.setTextFormat(Qt.PlainText)
+        self.summary_book_label.setTextFormat(Qt.PlainText)
         reasons = []
         if self.selected_student is None:
             reasons.append("select a student")
@@ -506,11 +482,7 @@ class IssueBookPage(QWidget):
             reasons.append("select a book")
         elif self.selected_book.get("available_quantity", 0) <= 0:
             reasons.append("book is not available")
-        can_issue = not reasons
-        self.issue_button.setEnabled(can_issue)
-        self.warning_label.setText(
-            "" if can_issue else "Please " + " and ".join(reasons) + "."
-        )
+        self.issue_button.setEnabled(not reasons)
 
     # -- Issue action ------------------------------------------------------
     def _issue(self):

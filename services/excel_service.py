@@ -96,19 +96,52 @@ class ImportSummary:
 # ---------------------------------------------------------------------------
 # Header reading helper
 # ---------------------------------------------------------------------------
-def _header_map(worksheet) -> dict:
-    """Map normalized header text -> column index from the first row."""
-    headers = {}
-    first_row = next(worksheet.iter_rows(min_row=1, max_row=1, values_only=True), None)
-    if first_row is None:
-        return headers
-    for idx, value in enumerate(first_row):
-        if value is None:
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _header_map(worksheet, expected_headers=None, max_scan_rows: int = 10) -> tuple[dict, int]:
+    """Map normalized header text -> column index and return (headers, 1-based row index).
+
+    When ``expected_headers`` is provided, scans rows 1..``max_scan_rows`` to
+    locate the real header row (e.g. row 5 in exported report sheets).
+    Falls back to row 1 if none matches.
+    """
+    expected = {h.lower() for h in (expected_headers or ())}
+    first_headers = {}
+    for row_idx, row in enumerate(
+        worksheet.iter_rows(min_row=1, max_row=max_scan_rows, values_only=True),
+        start=1,
+    ):
+        if row is None:
             continue
-        key = str(value).strip().lower()
-        if key and key not in headers:
-            headers[key] = idx
-    return headers
+        headers = {}
+        for idx, value in enumerate(row):
+            if value is None:
+                continue
+            key = str(value).strip().lower()
+            if key and key not in headers:
+                headers[key] = idx
+        if row_idx == 1:
+            first_headers = headers
+        if not expected:
+            return headers, row_idx
+        if headers and any(name in headers for name in expected):
+            return headers, row_idx
+    return first_headers, 1
+
+
+def _raw_cell_error(row, headers, *names) -> str | None:
+    """Return an Excel formula error token (e.g. '#REF!') if present in a column."""
+    for name in names:
+        idx = headers.get(name.lower())
+        if idx is not None and idx < len(row):
+            value = row[idx]
+            if value is None:
+                continue
+            text = str(value).strip().upper()
+            if text in _EXCEL_ERRORS:
+                return text
+    return None
 
 
 def _cell(row, headers, *names):
@@ -135,6 +168,30 @@ def _clean_excel_value(value):
     return value
 
 
+def _safe_cell(worksheet, value, font=None, fill=None, alignment=None):
+    """Build an Excel cell immune to formula injection (CWE-1236)."""
+    clean = _clean_excel_value(value)
+    is_str = isinstance(clean, str)
+    needs_quote = is_str and bool(clean) and (
+        clean[0] in _FORMULA_PREFIXES
+        or clean.lstrip()[:1] in ("=", "+", "-", "@")
+    )
+    if font is not None or fill is not None or alignment is not None or needs_quote:
+        cell = WriteOnlyCell(worksheet, value=clean)
+        if is_str:
+            cell.data_type = "s"
+        if needs_quote:
+            cell.quotePrefix = True
+        if font is not None:
+            cell.font = font
+        if fill is not None:
+            cell.fill = fill
+        if alignment is not None:
+            cell.alignment = alignment
+        return cell
+    return clean
+
+
 # ---------------------------------------------------------------------------
 # Import: books
 # ---------------------------------------------------------------------------
@@ -148,9 +205,11 @@ def import_books(file_path: str) -> ImportSummary:
     Duplicate rows within the same workbook are detected and skipped.
     """
     summary = ImportSummary()
-    workbook, worksheet = _open_workbook(file_path)
+    workbook, worksheet = _open_workbook(file_path, preferred_sheet="Books")
     try:
-        headers = _header_map(worksheet)
+        headers, header_row = _header_map(
+            worksheet, expected_headers=("book title", "title")
+        )
         if not headers:
             raise ServiceError("The Excel file appears to be empty.")
 
@@ -165,11 +224,24 @@ def import_books(file_path: str) -> ImportSummary:
         )
 
         for row_number, row in enumerate(
-            worksheet.iter_rows(min_row=2, values_only=True), start=2
+            worksheet.iter_rows(min_row=header_row + 1, values_only=True),
+            start=header_row + 1,
         ):
             if row is None or all(c is None or str(c).strip() == "" for c in row):
                 continue
             summary.total += 1
+
+            err_tok = (
+                _raw_cell_error(row, headers, "Book Title", "Title")
+                or _raw_cell_error(row, headers, "Total Quantity", "Total Qty", "Quantity")
+                or _raw_cell_error(row, headers, "Price")
+                or _raw_cell_error(row, headers, "Stock no", "Stock No", "stock_no", "Stock Number")
+            )
+            if err_tok:
+                summary.add_error(
+                    row_number, f"Cell contains an Excel formula error ({err_tok})."
+                )
+                continue
 
             title = _cell(row, headers, "Book Title", "Title")
             total_qty = _cell(row, headers, "Total Quantity", "Total Qty", "Quantity")
@@ -265,21 +337,37 @@ def import_students(file_path: str) -> ImportSummary:
     performance (one commit instead of one per row).
     """
     summary = ImportSummary()
-    workbook, worksheet = _open_workbook(file_path)
+    workbook, worksheet = _open_workbook(file_path, preferred_sheet="Students")
     try:
-        headers = _header_map(worksheet)
+        headers, header_row = _header_map(
+            worksheet,
+            expected_headers=("student id", "student code", "admission number"),
+        )
         if not headers:
             raise ServiceError("The Excel file appears to be empty.")
 
+        has_class = any(name in headers for name in ("class", "class name"))
+        has_division = "division" in headers
         seen_in_file = {}
         students = []
 
         for row_number, row in enumerate(
-            worksheet.iter_rows(min_row=2, values_only=True), start=2
+            worksheet.iter_rows(min_row=header_row + 1, values_only=True),
+            start=header_row + 1,
         ):
             if row is None or all(c is None or str(c).strip() == "" for c in row):
                 continue
             summary.total += 1
+
+            err_tok = (
+                _raw_cell_error(row, headers, "Student ID", "Student Code", "Admission Number")
+                or _raw_cell_error(row, headers, "Student Name", "Name")
+            )
+            if err_tok:
+                summary.add_error(
+                    row_number, f"Cell contains an Excel formula error ({err_tok})."
+                )
+                continue
 
             code = _cell(row, headers, "Student ID", "Student Code", "Admission Number")
             name = _cell(row, headers, "Student Name", "Name")
@@ -302,6 +390,8 @@ def import_students(file_path: str) -> ImportSummary:
                 "name": name,
                 "class_name": _cell(row, headers, "Class", "Class Name"),
                 "division": _cell(row, headers, "Division"),
+                "has_class": has_class,
+                "has_division": has_division,
             })
 
         if students:
@@ -341,8 +431,7 @@ def export_rows(columns, rows, filename: str, sheet_title: str = "Report",
     library = utils.get_setting("library_name", "")
     heading = report_title or sheet_title
 
-    title_cell = WriteOnlyCell(worksheet, value=_clean_excel_value(f"{heading}"))
-    title_cell.font = _TITLE_FONT
+    title_cell = _safe_cell(worksheet, f"{heading}", font=_TITLE_FONT)
     meta = []
     if school:
         meta.append(_clean_excel_value(school))
@@ -350,8 +439,8 @@ def export_rows(columns, rows, filename: str, sheet_title: str = "Report",
         meta.append(_clean_excel_value(library))
     pre_rows = [
         [title_cell],
-        [" — ".join(meta)] if meta else [],
-        [f"Exported on: {utils.now_timestamp()}"],
+        [_safe_cell(worksheet, " — ".join(meta))] if meta else [],
+        [_safe_cell(worksheet, f"Exported on: {utils.now_timestamp()}")],
         [],
     ]
     try:
@@ -413,66 +502,65 @@ def export_full_backup(directory: str = None) -> str:
 
     Saved in the backups folder by default. Returns the saved path.
     """
-    workbook = Workbook(write_only=True)
-
-    # Books sheet
-    ws_books = workbook.create_sheet("Books")
-    book_cols = ["Book ID", "Title", "Author", "Category",
-                 "Total Quantity", "Available Quantity", "Stock no", "Price",
-                 "Status", "Created At", "Updated At"]
-    _write_table_stream(
-        ws_books,
-        book_cols,
-        [{
-            "id": r["id"], "title": r["title"],
-            "author": r["author"], "category": r["category"],
-            "total_quantity": r["total_quantity"],
-            "available_quantity": r["available_quantity"],
-            "stock_no": r["stock_no"] or "",
-            "price": r["price"],
-            "status": r["status"],
-            "created_at": r["created_at"],
-            "updated_at": r["updated_at"],
-        } for r in database.fetch_all("SELECT * FROM books ORDER BY id")],
-    )
-
-    # Students sheet
-    ws_students = workbook.create_sheet("Students")
-    student_cols = ["Student ID", "Name", "Class", "Division",
-                    "Status", "Created At", "Updated At"]
-    _write_table_stream(
-        ws_students,
-        student_cols,
-        [_student_backup_row(r) for r in database.fetch_all("SELECT * FROM students ORDER BY id")],
-    )
-
-    # Book issues sheet
-    ws_issues = workbook.create_sheet("Book Issues")
-    issue_cols = ["Issue ID", "Student ID", "Student Name", "Book Title",
-                  "Issue Date", "Due Date", "Return Date", "Status", "Remarks"]
-    _write_table_stream(ws_issues, issue_cols, _issue_backup_rows())
-
-    # Settings sheet
-    ws_settings = workbook.create_sheet("Settings")
-    _write_table_stream(
-        ws_settings,
-        ["Setting Key", "Setting Value"],
-        [dict(r) for r in database.fetch_all(
-            "SELECT setting_key, setting_value FROM settings ORDER BY setting_key")],
-    )
-
-    target_dir = utils.resolve_dir(
-        directory
-        or backup_service._backup_folder
-        or utils.get_setting("backup_path", ""),
-        config.BACKUPS_DIR,
-    )
+    target_dir = backup_service.get_backup_dir(directory)
     try:
         os.makedirs(target_dir, exist_ok=True)
-        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        path = os.path.join(target_dir, f"library_full_backup_{stamp}.xlsx")
+    except OSError as exc:
+        raise ServiceError(
+            "Could not save the Excel backup. Check folder permissions."
+        ) from exc
+
+    workbook = Workbook(write_only=True)
+    try:
+        # Books sheet
+        ws_books = workbook.create_sheet("Books")
+        book_cols = ["Book ID", "Title", "Author", "Category",
+                     "Total Quantity", "Available Quantity", "Stock no", "Price",
+                     "Status", "Created At", "Updated At"]
+        _write_table_stream(
+            ws_books,
+            book_cols,
+            [{
+                "id": r["id"], "title": r["title"],
+                "author": r["author"], "category": r["category"],
+                "total_quantity": r["total_quantity"],
+                "available_quantity": r["available_quantity"],
+                "stock_no": r["stock_no"] or "",
+                "price": r["price"],
+                "status": r["status"],
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            } for r in database.fetch_all("SELECT * FROM books ORDER BY id")],
+        )
+
+        # Students sheet
+        ws_students = workbook.create_sheet("Students")
+        student_cols = ["Student ID", "Name", "Class", "Division",
+                        "Status", "Created At", "Updated At"]
+        _write_table_stream(
+            ws_students,
+            student_cols,
+            [_student_backup_row(r) for r in database.fetch_all("SELECT * FROM students ORDER BY id")],
+        )
+
+        # Book issues sheet
+        ws_issues = workbook.create_sheet("Book Issues")
+        issue_cols = ["Issue ID", "Student ID", "Student Name", "Book Title",
+                      "Issue Date", "Due Date", "Return Date", "Status", "Remarks"]
+        _write_table_stream(ws_issues, issue_cols, _issue_backup_rows())
+
+        # Settings sheet
+        ws_settings = workbook.create_sheet("Settings")
+        _write_table_stream(
+            ws_settings,
+            ["Setting Key", "Setting Value"],
+            [dict(r) for r in database.fetch_all(
+                "SELECT setting_key, setting_value FROM settings ORDER BY setting_key")],
+        )
+
+        path = os.path.join(target_dir, _timestamped_filename("library_full_backup"))
         workbook.save(path)
-    except (OSError, IllegalCharacterError, ValueError) as exc:
+    except (OSError, IllegalCharacterError, ValueError, database.DatabaseError) as exc:
         raise ServiceError(
             "Could not save the Excel backup. Check folder permissions."
         ) from exc
@@ -526,29 +614,27 @@ def _write_table_stream(worksheet, columns, rows, pre_rows=None):
         for pre in pre_rows:
             worksheet.append(pre)
 
-    header_cells = []
-    for header in columns:
-        cell = WriteOnlyCell(worksheet, value=header)
-        cell.fill = _HEADER_FILL
-        cell.font = _HEADER_FONT
-        cell.alignment = Alignment(horizontal="center")
-        header_cells.append(cell)
+    header_cells = [
+        _safe_cell(
+            worksheet,
+            str(header),
+            font=_HEADER_FONT,
+            fill=_HEADER_FILL,
+            alignment=Alignment(horizontal="center"),
+        )
+        for header in columns
+    ]
     worksheet.append(header_cells)
 
     for row in rows:
-        out = []
-        for value in list(row.values())[:col_count]:
-            clean = _clean_excel_value(value)
-            if isinstance(clean, str) and clean.startswith("="):
-                cell = WriteOnlyCell(worksheet, value=clean)
-                cell.data_type = "s"
-                out.append(cell)
-            else:
-                out.append(clean)
+        out = [
+            _safe_cell(worksheet, value)
+            for value in list(row.values())[:col_count]
+        ]
         worksheet.append(out)
 
 
-def _open_workbook(file_path: str):
+def _open_workbook(file_path: str, preferred_sheet: str = None):
     """Open a workbook in read-only mode. Returns (workbook, worksheet).
 
     Caller MUST close the workbook in a finally block.
@@ -563,7 +649,35 @@ def _open_workbook(file_path: str):
     except Exception:
         logger.exception("Unexpected error opening workbook: %s", file_path)
         raise ServiceError("Could not read the Excel file.")
-    return workbook, workbook.active
+    try:
+        worksheet = None
+        if preferred_sheet:
+            target = preferred_sheet.strip().lower()
+            for name in workbook.sheetnames:
+                if name.strip().lower() == target:
+                    candidate = workbook[name]
+                    if hasattr(candidate, "iter_rows"):
+                        worksheet = candidate
+                        break
+        if worksheet is None:
+            active = workbook.active
+            if active is not None and hasattr(active, "iter_rows"):
+                worksheet = active
+        if worksheet is None:
+            for ws in getattr(workbook, "worksheets", ()):
+                if hasattr(ws, "iter_rows"):
+                    worksheet = ws
+                    break
+        if worksheet is None:
+            raise ServiceError("The Excel file contains no readable worksheet.")
+        return workbook, worksheet
+    except ServiceError:
+        workbook.close()
+        raise
+    except Exception:
+        workbook.close()
+        logger.exception("Unexpected error selecting worksheet: %s", file_path)
+        raise ServiceError("Could not read the Excel file.")
 
 
 def _safe_sheet_name(name: str) -> str:

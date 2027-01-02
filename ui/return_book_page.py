@@ -231,8 +231,10 @@ class ReturnBookPage(QWidget):
         left = QVBoxLayout()
         left.setSpacing(2)
         self.detail_student = QLabel("Student: —")
+        self.detail_student.setTextFormat(Qt.PlainText)
         self.detail_student.setObjectName("fieldLabel")
         self.detail_book = QLabel("Book: —")
+        self.detail_book.setTextFormat(Qt.PlainText)
         self.detail_book.setStyleSheet("color: #475569; font-size: 12px;")
         left.addWidget(self.detail_student)
         left.addWidget(self.detail_book)
@@ -339,6 +341,10 @@ class ReturnBookPage(QWidget):
         self._apply_rows()
 
     def _apply_rows(self):
+        self.selected_issue = None
+        self.return_button.setEnabled(False)
+        self._clear_detail()
+
         overdue_count = sum(1 for r in self._all_rows if r.get("overdue_days", 0) > 0)
         if not self._all_rows:
             self._update_summary_pill("All clear", "#DCFCE7", "#15803D", "check_circle")
@@ -417,11 +423,16 @@ class ReturnBookPage(QWidget):
         self.detail_due_date.setStyleSheet("color: #475569; font-size: 12px;")
 
     def _return(self, target_issue=None):
+        is_inline = target_issue is not None and target_issue is not self.selected_issue
         issue = target_issue if target_issue is not None else self.selected_issue
         if issue is None:
             return
-        return_date = self.return_date.date().toString("yyyy-MM-dd")
-        remarks = self.remarks_input.text().strip() or None
+        if is_inline:
+            return_date = QDate.currentDate().toString("yyyy-MM-dd")
+            remarks = None
+        else:
+            return_date = self.return_date.date().toString("yyyy-MM-dd")
+            remarks = self.remarks_input.text().strip() or None
         try:
             issue_service.return_book(issue["issue_id"], return_date, remarks)
             theme.show_success(self, "Book returned successfully.")

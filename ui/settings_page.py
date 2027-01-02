@@ -398,30 +398,51 @@ class SettingsPage(QWidget):
     def _refresh_ollama_models(self):
         url = self.ollama_url_input.text().strip() or "http://localhost:11434"
         current = self.ollama_model_combo.currentText().strip()
-        try:
-            models = local_llm_service.list_models(url)
-        except Exception as exc:
-            self.ai_status_label.setText(f"Could not fetch models: {exc}")
+        self.ai_status_label.setText("Checking Ollama models...")
+        self.ai_status_label.setStyleSheet("color: #64748B; font-size: 12px;")
+
+        def on_ok(models):
+            if not models:
+                self.ai_status_label.setText("Ollama responded, but no models are installed yet.")
+                self.ai_status_label.setStyleSheet("color: #B45309; font-size: 12px;")
+                return
+            self.ollama_model_combo.clear()
+            self.ollama_model_combo.addItems(models)
+            if current and current in models:
+                self.ollama_model_combo.setCurrentText(current)
+            self.ai_status_label.setText(f"Found {len(models)} installed model(s).")
+            self.ai_status_label.setStyleSheet("color: #15803D; font-size: 12px;")
+
+        def on_err(msg):
+            self.ai_status_label.setText(f"Could not fetch models: {msg}")
             self.ai_status_label.setStyleSheet("color: #DC2626; font-size: 12px;")
-            return
-        if not models:
-            self.ai_status_label.setText("Ollama responded, but no models are installed yet.")
-            self.ai_status_label.setStyleSheet("color: #B45309; font-size: 12px;")
-            return
-        self.ollama_model_combo.clear()
-        self.ollama_model_combo.addItems(models)
-        if current and current in models:
-            self.ollama_model_combo.setCurrentText(current)
-        self.ai_status_label.setText(f"Found {len(models)} installed model(s).")
-        self.ai_status_label.setStyleSheet("color: #15803D; font-size: 12px;")
+
+        run_worker(self.main_window or self, local_llm_service.list_models, on_ok, on_err, url)
 
     def _test_ollama_connection(self):
         url = self.ollama_url_input.text().strip() or "http://localhost:11434"
         model = self.ollama_model_combo.currentText().strip()
-        ok, msg = local_llm_service.test_connection(url, model)
-        self.ai_status_label.setText(msg)
-        color = "#15803D" if ok else "#DC2626"
-        self.ai_status_label.setStyleSheet(f"color: {color}; font-size: 12px;")
+        self.ai_status_label.setText("Testing Ollama connection...")
+        self.ai_status_label.setStyleSheet("color: #64748B; font-size: 12px;")
+
+        def on_ok(result):
+            ok, msg = result
+            self.ai_status_label.setText(msg)
+            color = "#15803D" if ok else "#DC2626"
+            self.ai_status_label.setStyleSheet(f"color: {color}; font-size: 12px;")
+
+        def on_err(msg):
+            self.ai_status_label.setText(msg)
+            self.ai_status_label.setStyleSheet("color: #DC2626; font-size: 12px;")
+
+        run_worker(
+            self.main_window or self,
+            local_llm_service.test_connection,
+            on_ok,
+            on_err,
+            url,
+            model,
+        )
 
     # -- Data --------------------------------------------------------------
     def refresh(self):
@@ -454,6 +475,7 @@ class SettingsPage(QWidget):
         self.ollama_model_combo.setCurrentText(
             settings.get("ollama_model", config.DEFAULT_SETTINGS["ollama_model"])
         )
+        self.ai_status_label.setText("")
         display_text = backup_text if backup_text.startswith("●") else f"● {backup_text}"
         self.backup_info.setText(display_text)
 
@@ -556,7 +578,7 @@ class SettingsPage(QWidget):
             theme.show_error(self, msg)
 
         run_worker(
-            self.main_window,
+            self.main_window or self,
             backup_service.restore_database,
             on_ok,
             on_err,

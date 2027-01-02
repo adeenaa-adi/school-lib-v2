@@ -10,6 +10,7 @@ import logging
 import os
 import sqlite3
 import threading
+import weakref
 from contextlib import contextmanager
 
 from app import config, utils
@@ -18,9 +19,32 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 8
 
+
+class _ConnHolder:
+    """Weak-referencable wrapper that closes its SQLite connection when garbage-collected."""
+
+    __slots__ = ("conn", "__weakref__")
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def close(self) -> None:
+        conn = self.conn
+        if conn is None:
+            return
+        self.conn = None
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+    def __del__(self):
+        self.close()
+
+
 _local = threading.local()
 _conn_lock = threading.Lock()
-_all_conns: set = set()
+_all_conns: weakref.WeakSet = weakref.WeakSet()
 _conn_generation: int = 0
 
 
@@ -46,42 +70,62 @@ def _configure_connection(conn: sqlite3.Connection) -> sqlite3.Connection:
 
 def _thread_conn() -> sqlite3.Connection:
     """Return a persistent SQLite connection for the current thread."""
-    conn = getattr(_local, "conn", None)
+    holder = getattr(_local, "holder", None)
     db_path = getattr(_local, "db_path", None)
     gen = getattr(_local, "gen", -1)
     with _conn_lock:
         current_gen = _conn_generation
-    if conn is not None and db_path == config.DATABASE_PATH and gen == current_gen:
-        return conn
-    if conn is not None:
+        target_path = config.DATABASE_PATH
+    if (
+        holder is not None
+        and holder.conn is not None
+        and db_path == target_path
+        and gen == current_gen
+    ):
+        return holder.conn
+    if holder is not None:
         with _conn_lock:
-            _all_conns.discard(conn)
+            _all_conns.discard(holder)
+        holder.close()
+        _local.holder = None
+
+    for _attempt in range(3):
+        with _conn_lock:
+            open_gen = _conn_generation
+            target_path = config.DATABASE_PATH
+        conn = None
         try:
-            conn.close()
-        except sqlite3.Error:
-            pass
-    conn = None
-    try:
-        # check_same_thread=False allows close_connections() from another
-        # thread (e.g. restore running on a worker thread on Windows).
-        conn = sqlite3.connect(
-            config.DATABASE_PATH, timeout=10, check_same_thread=False
-        )
-        _configure_connection(conn)
-    except sqlite3.Error as exc:  # pragma: no cover - defensive
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
-        raise DatabaseError(f"Could not open database: {exc}") from exc
-    with _conn_lock:
-        _all_conns.add(conn)
-        current_gen = _conn_generation
-    _local.conn = conn
-    _local.db_path = config.DATABASE_PATH
-    _local.gen = current_gen
-    return conn
+            # check_same_thread=False allows close_connections() from another
+            # thread (e.g. restore running on a worker thread on Windows).
+            conn = sqlite3.connect(
+                target_path, timeout=10, check_same_thread=False
+            )
+            _configure_connection(conn)
+        except sqlite3.Error as exc:  # pragma: no cover - defensive
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            raise DatabaseError(f"Could not open database: {exc}") from exc
+
+        holder = _ConnHolder(conn)
+        with _conn_lock:
+            if _conn_generation != open_gen or config.DATABASE_PATH != target_path:
+                # A restore/close raced with connect(); discard and retry.
+                stale = True
+            else:
+                _all_conns.add(holder)
+                stale = False
+        if stale:
+            holder.close()
+            continue
+        _local.holder = holder
+        _local.db_path = target_path
+        _local.gen = open_gen
+        return conn
+
+    raise DatabaseError("Could not open database due to concurrent close/restore.")
 
 
 def close_connections() -> None:
@@ -89,17 +133,14 @@ def close_connections() -> None:
     global _conn_generation
     with _conn_lock:
         _conn_generation += 1
-        conns = set(_all_conns)
+        holders = list(_all_conns)
         _all_conns.clear()
-    local_conn = getattr(_local, "conn", None)
-    if local_conn is not None:
-        conns.add(local_conn)
-    for conn in conns:
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
-    _local.conn = None
+    local_holder = getattr(_local, "holder", None)
+    if local_holder is not None:
+        holders.append(local_holder)
+    for holder in holders:
+        holder.close()
+    _local.holder = None
     _local.db_path = None
     _local.gen = -1
 
@@ -170,6 +211,11 @@ def initialize_database() -> None:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='books'"
         ).fetchone() is not None
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if books_exists and version > SCHEMA_VERSION:
+            raise DatabaseError(
+                f"Database version ({version}) is newer than this application supports "
+                f"({SCHEMA_VERSION}). Please update the application."
+            )
         conn.executescript(schema_sql)
         conn.execute("PRAGMA journal_mode = WAL;")
         if not books_exists:
@@ -189,6 +235,13 @@ def initialize_database() -> None:
                 conn.execute("PRAGMA user_version = 1")
             conn.commit()
             _run_migrations(conn)
+        try:
+            conn.execute("PRAGMA optimize(0x10002);")
+        except sqlite3.Error:
+            try:
+                conn.execute("PRAGMA optimize;")
+            except sqlite3.Error:
+                pass
     except sqlite3.Error as exc:
         conn.rollback()
         raise DatabaseError(f"Could not initialize database: {exc}") from exc

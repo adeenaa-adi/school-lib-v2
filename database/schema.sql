@@ -147,12 +147,13 @@ CREATE INDEX IF NOT EXISTS idx_books_category ON books(category);
 
 CREATE INDEX IF NOT EXISTS idx_books_status ON books(status);
 
-CREATE INDEX IF NOT EXISTS idx_students_code ON students(student_code);
+CREATE INDEX IF NOT EXISTS idx_students_code_upper ON students(UPPER(student_code));
 CREATE INDEX IF NOT EXISTS idx_students_name ON students(name);
 CREATE INDEX IF NOT EXISTS idx_students_class ON students(class_name);
 CREATE INDEX IF NOT EXISTS idx_students_status ON students(status);
 
 CREATE INDEX IF NOT EXISTS idx_issues_book_id ON book_issues(book_id);
+CREATE INDEX IF NOT EXISTS idx_issues_active_book ON book_issues(book_id) WHERE status = 'ISSUED';
 CREATE INDEX IF NOT EXISTS idx_issues_student_id ON book_issues(student_id);
 CREATE INDEX IF NOT EXISTS idx_issues_status ON book_issues(status);
 CREATE INDEX IF NOT EXISTS idx_issues_issue_date ON book_issues(issue_date);

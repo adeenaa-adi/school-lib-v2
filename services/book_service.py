@@ -29,14 +29,20 @@ def get_books(search: str = "", status: str = None, availability: str = None,
 
     sort_in_python = False
     if len(term) >= 3:
-        clauses.insert(0, "books_fts MATCH ?")
-        params.insert(0, utils.fts_phrase(term))
-        from_sql = "FROM books_fts f JOIN books b ON b.id = f.rowid"
+        phrase = utils.fts_phrase(term)
+        like = utils.like_pattern(term)
+        clauses.insert(
+            0,
+            "(b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH ?) "
+            "OR b.stock_no LIKE ? ESCAPE '\\')",
+        )
+        params[0:0] = [phrase, like]
+        from_sql = "FROM books b"
         if limit is not None:
             try:
                 probe = database.fetch_all(
                     "SELECT rowid FROM books_fts WHERE books_fts MATCH ? LIMIT 5001",
-                    (utils.fts_phrase(term),),
+                    (phrase,),
                 )
             except database.DatabaseError as exc:
                 raise ServiceError("Unable to load books.") from exc
@@ -48,9 +54,9 @@ def get_books(search: str = "", status: str = None, availability: str = None,
         clauses.insert(
             0,
             "(b.title LIKE ? ESCAPE '\\' OR b.author LIKE ? ESCAPE '\\' "
-            "OR b.category LIKE ? ESCAPE '\\')",
+            "OR b.category LIKE ? ESCAPE '\\' OR b.stock_no LIKE ? ESCAPE '\\')",
         )
-        params[0:0] = [like, like, like]
+        params[0:0] = [like, like, like, like]
         from_sql = "FROM books b"
         sort_in_python = False
     else:
@@ -117,14 +123,6 @@ def add_book(data: dict) -> int:
 
     price = _parse_price(price_raw)
 
-    existing = find_by_normalized_key(
-        title, data.get("author"), data.get("category")
-    )
-    if existing:
-        raise ServiceError(
-            "A book with this title, author, and category already exists."
-        )
-
     book_key = utils.compute_book_key(title, data.get("author"), data.get("category"))
     status = data.get("status")
     if status not in (config.STATUS_ACTIVE, config.STATUS_INACTIVE):
@@ -162,10 +160,6 @@ def update_book(book_id: int, data: dict) -> None:
     Total quantity cannot drop below the number of copies currently issued.
     Available quantity is adjusted so ``total - available == issued`` stays true.
     """
-    book = get_book(book_id)
-    if book is None:
-        raise ServiceError("Book not found.")
-
     title = (data.get("title") or "").strip()
     total_raw = data.get("total_quantity")
     price_raw = data.get("price")
@@ -174,51 +168,63 @@ def update_book(book_id: int, data: dict) -> None:
         raise ServiceError(result.message)
     new_total = int(str(total_raw).strip())
 
-    price = _parse_price(price_raw) if price_raw is not None else book.get("price", 0.0)
-
-    issued = get_issued_count(book_id)
-    if new_total < issued:
-        raise ServiceError(
-            f"Total quantity cannot be less than currently issued copies ({issued})."
-        )
-
-    # Keep issued and damaged copies unavailable.
-    unavailable = get_unavailable_count(book_id)
-    new_available = max(0, new_total - unavailable)
-
     author = (data.get("author") or "").strip() or None
     category = (data.get("category") or "").strip() or None
     book_key = utils.compute_book_key(title, author, category)
 
-    # Absent key = keep current value; present (possibly empty) = set/clear it.
-    if "stock_no" in data:
-        stock_no = (data.get("stock_no") or "").strip() or None
-    else:
-        stock_no = book.get("stock_no")
-
-    status = data.get("status")
-    if status not in (config.STATUS_ACTIVE, config.STATUS_INACTIVE):
-        status = book["status"]
-
     try:
-        database.execute(
-            "UPDATE books SET title = ?, author = ?, category = ?, "
-            "book_key = ?, total_quantity = ?, "
-            "available_quantity = ?, price = ?, stock_no = ?, status = ?, updated_at = ? WHERE id = ?",
-            (
-                title,
-                author,
-                category,
-                book_key,
-                new_total,
-                new_available,
-                price,
-                stock_no,
-                status,
-                utils.now_timestamp(),
-                book_id,
-            ),
-        )
+        with database.transaction() as conn:
+            row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+            if row is None:
+                raise ServiceError("Book not found.")
+            book = dict(row)
+
+            price = _parse_price(price_raw) if price_raw is not None else book.get("price", 0.0)
+            issued = int(conn.execute(
+                "SELECT COUNT(*) FROM book_issues WHERE book_id = ? AND status = 'ISSUED'",
+                (book_id,),
+            ).fetchone()[0])
+            if new_total < issued:
+                raise ServiceError(
+                    f"Total quantity cannot be less than currently issued copies ({issued})."
+                )
+
+            # Keep issued and damaged copies unavailable.
+            unavailable = int(conn.execute(
+                "SELECT COUNT(*) FROM book_issues "
+                "WHERE book_id = ? AND status IN ('ISSUED', 'DAMAGED')",
+                (book_id,),
+            ).fetchone()[0])
+            new_available = max(0, new_total - unavailable)
+
+            # Absent key = keep current value; present (possibly empty) = set/clear it.
+            if "stock_no" in data:
+                stock_no = (data.get("stock_no") or "").strip() or None
+            else:
+                stock_no = book.get("stock_no")
+
+            status = data.get("status")
+            if status not in (config.STATUS_ACTIVE, config.STATUS_INACTIVE):
+                status = book["status"]
+
+            conn.execute(
+                "UPDATE books SET title = ?, author = ?, category = ?, "
+                "book_key = ?, total_quantity = ?, "
+                "available_quantity = ?, price = ?, stock_no = ?, status = ?, updated_at = ? WHERE id = ?",
+                (
+                    title,
+                    author,
+                    category,
+                    book_key,
+                    new_total,
+                    new_available,
+                    price,
+                    stock_no,
+                    status,
+                    utils.now_timestamp(),
+                    book_id,
+                ),
+            )
     except database.DatabaseError as exc:
         raise ServiceError(_friendly_db_error(exc)) from exc
 
@@ -231,16 +237,21 @@ def delete_book(book_id: int) -> None:
     Refused if any copies of the book are currently issued.
     All operations run inside a single transaction.
     """
-    book = get_book(book_id)
-    if book is None:
-        raise ServiceError("Book not found.")
-    if get_issued_count(book_id) > 0:
-        raise ServiceError(
-            "This book cannot be deleted because one or more copies are "
-            "currently issued. Return all copies before deleting the book."
-        )
     try:
         with database.transaction() as conn:
+            book = conn.execute("SELECT id, title FROM books WHERE id = ?", (book_id,)).fetchone()
+            if book is None:
+                raise ServiceError("Book not found.")
+            issued = int(conn.execute(
+                "SELECT COUNT(*) FROM book_issues WHERE book_id = ? AND status = 'ISSUED'",
+                (book_id,),
+            ).fetchone()[0])
+            if issued > 0:
+                raise ServiceError(
+                    "This book cannot be deleted because one or more copies are "
+                    "currently issued. Return all copies before deleting the book."
+                )
+            title = book["title"]
             conn.execute(
                 "DELETE FROM book_issues WHERE book_id = ?", (book_id,)
             )
@@ -252,7 +263,7 @@ def delete_book(book_id: int) -> None:
 
     utils.log_activity(
         "BOOK_DELETED",
-        f"Book deleted: {book['title']} (id={book_id})",
+        f"Book deleted: {title} (id={book_id})",
     )
 
 
@@ -287,20 +298,6 @@ def get_unavailable_count(book_id: int) -> int:
 # Duplicate-aware import (used by Excel import)
 # ---------------------------------------------------------------------------
 
-def find_by_normalized_key(title: str, author: str = None,
-                           category: str = None) -> dict | None:
-    """Return an existing book matching the normalized composite key, or None."""
-    key = utils.compute_book_key(title, author, category)
-    if not key:
-        return None
-    try:
-        row = database.fetch_one(
-            "SELECT * FROM books WHERE book_key = ?", (key,)
-        )
-    except database.DatabaseError as exc:
-        raise ServiceError("Unable to look up existing book.") from exc
-    return dict(row) if row else None
-
 
 def import_books_batch(books: list[dict]) -> dict:
     """Import many books in a single transaction.
@@ -325,37 +322,35 @@ def import_books_batch(books: list[dict]) -> dict:
     })
     issued_counts = {}
     unavailable_counts = {}
-    try:
-        for i in range(0, len(candidate_keys), 500):
-            chunk = candidate_keys[i:i + 500]
-            placeholders = ",".join("?" * len(chunk))
-            for r in database.fetch_all(
-                f"SELECT * FROM books WHERE book_key IN ({placeholders})",
-                tuple(chunk),
-            ):
-                if r["book_key"]:
-                    existing[r["book_key"]] = dict(r)
-        existing_ids = [b["id"] for b in existing.values()]
-        for i in range(0, len(existing_ids), 500):
-            chunk = existing_ids[i:i + 500]
-            placeholders = ",".join("?" * len(chunk))
-            for r in database.fetch_all(
-                f"SELECT book_id, "
-                f"SUM(CASE WHEN status = 'ISSUED' THEN 1 ELSE 0 END), "
-                f"COUNT(*) "
-                f"FROM book_issues "
-                f"WHERE status IN ('ISSUED', 'DAMAGED') AND book_id IN ({placeholders}) "
-                f"GROUP BY book_id",
-                tuple(chunk),
-            ):
-                issued_counts[r[0]] = int(r[1] or 0)
-                unavailable_counts[r[0]] = int(r[2] or 0)
-    except database.DatabaseError as exc:
-        raise ServiceError("Unable to load existing books.") from exc
 
     now = utils.now_timestamp()
     try:
         with database.transaction() as conn:
+            for i in range(0, len(candidate_keys), 500):
+                chunk = candidate_keys[i:i + 500]
+                placeholders = ",".join("?" * len(chunk))
+                for r in conn.execute(
+                    f"SELECT * FROM books WHERE book_key IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall():
+                    if r["book_key"]:
+                        existing[r["book_key"]] = dict(r)
+            existing_ids = [b["id"] for b in existing.values()]
+            for i in range(0, len(existing_ids), 500):
+                chunk = existing_ids[i:i + 500]
+                placeholders = ",".join("?" * len(chunk))
+                for r in conn.execute(
+                    f"SELECT book_id, "
+                    f"SUM(CASE WHEN status = 'ISSUED' THEN 1 ELSE 0 END), "
+                    f"COUNT(*) "
+                    f"FROM book_issues "
+                    f"WHERE status IN ('ISSUED', 'DAMAGED') AND book_id IN ({placeholders}) "
+                    f"GROUP BY book_id",
+                    tuple(chunk),
+                ).fetchall():
+                    issued_counts[r[0]] = int(r[1] or 0)
+                    unavailable_counts[r[0]] = int(r[2] or 0)
+
             for data in books:
                 row_number = data.get("row")
                 title = (data.get("title") or "").strip()

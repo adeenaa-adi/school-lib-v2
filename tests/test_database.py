@@ -48,7 +48,20 @@ class TestSchemaInit:
 
     def test_check_integrity_on_missing_db(self, db_path):
         """check_integrity does nothing if no database file exists."""
+        database.close_connections()
+        if os.path.exists(db_path):
+            os.remove(db_path)
         database.check_integrity()  # no error even without file
+
+    def test_quick_check_healthy_and_corrupted(self, db_path):
+        """quick_check passes on a healthy DB and fails on a corrupted file."""
+        database.initialize_database()
+        database.quick_check()
+        database.close_connections()
+        with open(db_path, "wb") as f:
+            f.write(b"CORRUPT DATABASE BYTES" * 200)
+        with pytest.raises(database.DatabaseError):
+            database.quick_check()
 
 
 # ---------------------------------------------------------------------------
@@ -760,6 +773,7 @@ class TestMigrationV1toV2:
         audit = conn.execute(
             "SELECT status FROM migration_audit ORDER BY id DESC LIMIT 1"
         ).fetchone()
+        assert audit is None
         conn.close()
 
     def test_merge_above_threshold_flagged_for_review(self, db_path):
@@ -1022,6 +1036,9 @@ class TestMigrationV7ToV8:
             "INSERT INTO students (student_code, name, class_name, division, status, created_at, updated_at) "
             "VALUES ('STU1', 'Asha', '9', 'A', 'ACTIVE', 'now', 'now')"
         )
+        conn.execute("DROP TABLE IF EXISTS promotion_changes")
+        conn.execute("DROP TABLE IF EXISTS promotion_runs")
+        conn.execute("DELETE FROM settings WHERE setting_key = 'academic_year'")
         conn.execute("PRAGMA user_version = 7")
         conn.commit()
         conn.close()
@@ -1031,6 +1048,13 @@ class TestMigrationV7ToV8:
         conn = database.get_connection()
         try:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+            tables = {
+                r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            assert "promotion_runs" in tables
+            assert "promotion_changes" in tables
             row = conn.execute(
                 "SELECT name, class_name FROM students WHERE student_code='STU1'"
             ).fetchone()

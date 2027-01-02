@@ -19,8 +19,10 @@ Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=assets\icons\app_icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 CloseApplications=force
 

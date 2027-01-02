@@ -38,7 +38,7 @@ def dashboard_summary() -> dict:
             default=0,
         ))
         unique_titles = int(database.fetch_value(
-            "SELECT COUNT(*) FROM books",
+            "SELECT COUNT(*) FROM books WHERE status = 'ACTIVE'",
             default=0,
         ))
         return {
@@ -149,21 +149,18 @@ def report_available_books(search: str = ""):
 
 def report_students(search: str = ""):
     try:
-        like = utils.like_pattern(search) if search else "%"
-        rows = database.fetch_all(
-            "SELECT student_code, name, class_name, division, status "
-            "FROM students WHERE (student_code LIKE ? ESCAPE '\\' "
-            "OR name LIKE ? ESCAPE '\\' OR class_name LIKE ? ESCAPE '\\' "
-            "OR division LIKE ? ESCAPE '\\') "
-            "ORDER BY name ASC",
-            (like, like, like, like),
-        )
-        rows = [dict(r) for r in rows]
-        for row in rows:
-            if row.get("division"):
-                row["division"] = row["division"].strip().upper()
+        students = student_service.get_students(search=search)
+        rows = [{
+            "student_code": s.get("student_code"),
+            "name": s.get("name"),
+            "class_name": s.get("class_name"),
+            "division": (s.get("division") or "").strip().upper() or None,
+            "status": s.get("status"),
+        } for s in students]
         columns = ["Student ID", "Name", "Class", "Division", "Status"]
         return columns, rows
+    except ServiceError:
+        raise
     except database.DatabaseError:
         logger.exception("report_students failed")
         raise ServiceError("Unable to load student report.")
@@ -308,26 +305,64 @@ def report_most_issued_books(search: str = "", date_from: str = None, date_to: s
 
 
 def report_date_wise_issue(date_from: str = None, date_to: str = None):
-    return _date_report("issue_date", date_from, date_to)
+    return _issue_query(
+        "issue_date", date_from=date_from, date_to=date_to, require_date_not_null=True
+    )
 
 
 def report_date_wise_return(date_from: str = None, date_to: str = None):
-    return _date_report("return_date", date_from, date_to, only_returned=True)
+    return _issue_query(
+        "return_date",
+        status="RETURNED",
+        date_from=date_from,
+        date_to=date_to,
+        require_date_not_null=True,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Internal shared builders
 # ---------------------------------------------------------------------------
 def _issue_report(status, search="", date_from=None, date_to=None):
+    date_col = "return_date" if status == "RETURNED" else "issue_date"
+    return _issue_query(
+        date_col,
+        status=status,
+        search=search,
+        date_from=date_from,
+        date_to=date_to,
+        include_search=True,
+    )
+
+
+def _issue_query(
+    date_col: str,
+    status: str = None,
+    search: str = "",
+    date_from: str = None,
+    date_to: str = None,
+    require_date_not_null: bool = False,
+    include_search: bool = False,
+):
+    if date_col not in ("issue_date", "return_date"):
+        raise ValueError(f"Unsupported date column: {date_col}")
     try:
-        like = utils.like_pattern(search) if search else "%"
-        date_col = "return_date" if status == "RETURNED" else "issue_date"
-        clauses = [
-            "bi.status = ?",
-            "(s.student_code LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\' "
-            "OR b.title LIKE ? ESCAPE '\\')",
-        ]
-        params = [status, like, like, like]
+        clauses = []
+        params = []
+        if require_date_not_null:
+            clauses.append(f"bi.{date_col} IS NOT NULL")
+        if status:
+            clauses.append("bi.status = ?")
+            params.append(status)
+        if include_search:
+            term = (search or "").strip()
+            if term:
+                like = utils.like_pattern(term)
+                clauses.append(
+                    "(s.student_code LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\' "
+                    "OR b.title LIKE ? ESCAPE '\\')"
+                )
+                params.extend([like, like, like])
         date_from = (date_from or "").strip() or None
         date_to = (date_to or "").strip() or None
         if date_from:
@@ -336,12 +371,12 @@ def _issue_report(status, search="", date_from=None, date_to=None):
         if date_to:
             clauses.append(f"bi.{date_col} <= ?")
             params.append(f"{date_to} 23:59:59")
-        where = " AND ".join(clauses)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         rows = database.fetch_all(
             f"SELECT bi.id AS issue_id, s.student_code, s.name AS student_name, "
             f"b.title AS book_title, bi.issue_date, bi.due_date, bi.return_date, "
             f"bi.status FROM book_issues bi JOIN books b ON bi.book_id = b.id "
-            f"JOIN students s ON bi.student_id = s.id WHERE {where} "
+            f"JOIN students s ON bi.student_id = s.id {where}"
             f"ORDER BY bi.{date_col} DESC, bi.id DESC",
             tuple(params),
         )
@@ -349,36 +384,5 @@ def _issue_report(status, search="", date_from=None, date_to=None):
                    "Issue Date", "Due Date", "Return Date", "Status"]
         return columns, [dict(r) for r in rows]
     except database.DatabaseError:
-        logger.exception("_issue_report failed")
-        raise ServiceError("Unable to load the requested report.")
-
-
-def _date_report(date_field, date_from, date_to, only_returned=False):
-    try:
-        clauses = [f"bi.{date_field} IS NOT NULL"]
-        params = []
-        if only_returned:
-            clauses.append("bi.status = 'RETURNED'")
-        date_from = (date_from or "").strip() or None
-        date_to = (date_to or "").strip() or None
-        if date_from:
-            clauses.append(f"bi.{date_field} >= ?")
-            params.append(date_from)
-        if date_to:
-            clauses.append(f"bi.{date_field} <= ?")
-            params.append(f"{date_to} 23:59:59")
-        where = " AND ".join(clauses)
-        rows = database.fetch_all(
-            f"SELECT bi.id AS issue_id, s.student_code, s.name AS student_name, "
-            f"b.title AS book_title, bi.issue_date, bi.due_date, bi.return_date, "
-            f"bi.status FROM book_issues bi JOIN books b ON bi.book_id = b.id "
-            f"JOIN students s ON bi.student_id = s.id WHERE {where} "
-            f"ORDER BY bi.{date_field} DESC, bi.id DESC",
-            tuple(params),
-        )
-        columns = ["Issue ID", "Student ID", "Student Name", "Book Title",
-                   "Issue Date", "Due Date", "Return Date", "Status"]
-        return columns, [dict(r) for r in rows]
-    except database.DatabaseError:
-        logger.exception("_date_report failed")
+        logger.exception("_issue_query failed")
         raise ServiceError("Unable to load the requested report.")

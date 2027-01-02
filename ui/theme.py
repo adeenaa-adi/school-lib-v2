@@ -5,10 +5,8 @@ stylesheet, status & category badges, upgraded KPI cards, toggle switch,
 pills, empty state widget, and light-themed message box helpers.
 """
 
-import os
-
 from PySide6.QtCore import QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -22,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import COLORS, LOGO_PATH
+from app.config import COLORS
 from ui import icons
 
 # ---------------------------------------------------------------------------
@@ -685,37 +683,11 @@ class EmptyStateWidget(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Reusable logo widget
-# ---------------------------------------------------------------------------
-class LogoLabel(QLabel):
-    """A fixed-size logo that preserves aspect ratio."""
-
-    def __init__(self, size: int = 64, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(size, size)
-        self.setAlignment(Qt.AlignCenter)
-        self._load(size)
-
-    def _load(self, size: int):
-        if os.path.exists(LOGO_PATH):
-            pixmap = QPixmap(LOGO_PATH)
-            if not pixmap.isNull():
-                self.setPixmap(
-                    pixmap.scaled(
-                        size, size,
-                        Qt.KeepAspectRatio,
-                        Qt.SmoothTransformation,
-                    )
-                )
-                return
-        self.hide()
-
-
-# ---------------------------------------------------------------------------
 # Styled message boxes (light theme matching the rest of the application)
 # ---------------------------------------------------------------------------
 def _style_message_box(box: QMessageBox) -> None:
     """Apply light-theme styling so all text is clearly readable."""
+    box.setTextFormat(Qt.PlainText)
     box.setStyleSheet("""
         QMessageBox {
             background-color: #FFFFFF;

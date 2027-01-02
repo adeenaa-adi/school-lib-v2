@@ -42,7 +42,7 @@ if exist "dist" (
 )
 
 REM Remove Python cache files from source directories only (not .venv)
-for %%p in (app services ui tests) do (
+for %%p in (app services ui ml tests) do (
     if exist "%%p" (
         for /d /r "%%p" %%d in (__pycache__) do @if exist "%%d" rmdir /s /q "%%d" 2>nul
         del /s /q "%%p\*.pyc" 2>nul
@@ -110,7 +110,9 @@ if defined ISCC (
     echo Building installer...
     "%ISCC%" installer.iss
     if errorlevel 1 (
-        echo [WARNING] Installer build failed.
+        echo [ERROR] Installer build failed.
+        pause
+        exit /b 1
     ) else (
         echo [OK] Installer built.
     )

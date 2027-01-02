@@ -441,13 +441,12 @@ class BooksPage(QWidget):
 
     def _export_excel(self):
         search, status, availability = self._current_filters()
-        try:
+
+        def _do_export():
             books = book_service.get_books(
                 search=search, status=status, availability=availability
             )
-        except ServiceError as exc:
-            theme.show_error(self, str(exc))
-            return
+            return excel_service.export_books(books)
 
         def on_ok(path):
             theme.show_success(
@@ -457,4 +456,4 @@ class BooksPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self.main_window or self, excel_service.export_books, on_ok, on_err, books)
+        run_worker(self.main_window or self, _do_export, on_ok, on_err)

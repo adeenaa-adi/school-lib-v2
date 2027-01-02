@@ -21,21 +21,32 @@ def _setup_logging() -> str:
     """Configure file logging in the app-data /logs folder.
 
     Returns the log path so it can be shown in error dialogs.
+    Falls back cleanly if the logs folder or file cannot be opened.
     """
-    log_dir = Path(config.DATA_DIR) / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / f"startup_{datetime.now():%Y-%m-%d}.log"
+    stream_handler = (
+        logging.StreamHandler(sys.stderr)
+        if not getattr(sys, "frozen", False)
+        else logging.NullHandler()
+    )
+    try:
+        log_dir = Path(config.DATA_DIR) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / f"startup_{datetime.now():%Y-%m-%d}.log"
+        handlers = [
+            logging.FileHandler(str(log_file), encoding="utf-8"),
+            stream_handler,
+        ]
+        result = str(log_file)
+    except OSError:
+        handlers = [stream_handler]
+        result = "(logging unavailable)"
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s  %(levelname)-8s  %(message)s",
-        handlers=[
-            logging.FileHandler(str(log_file), encoding="utf-8"),
-            logging.StreamHandler(sys.stderr) if not getattr(sys, "frozen", False) else
-            logging.NullHandler(),
-        ],
+        handlers=handlers,
     )
-    return str(log_file)
+    return result
 
 
 class _SplashWidget(QWidget):

@@ -19,7 +19,7 @@ Download the standalone executable from the [Releases](https://github.com/febzzz
 | File | Description |
 |---|---|
 | `School Library Management System.exe` | Single-file standalone. Copy anywhere and run. No Python or DLLs needed. |
-| `School-Library-Management-System-Setup.exe` | Installer (recommended for most users) |
+| `SchoolLibraryManagement_Setup_1.0.1.exe` | Installer (recommended for most users) |
 
 Data is stored in `%LOCALAPPDATA%\School Library Management System\` and persists across updates.
 

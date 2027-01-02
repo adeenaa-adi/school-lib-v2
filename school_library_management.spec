@@ -4,8 +4,6 @@
 import os
 from PyInstaller.utils.hooks import collect_submodules
 
-block_cipher = None
-
 # ---------------------------------------------------------------------------
 # Data files bundled inside _internal/
 # ---------------------------------------------------------------------------
@@ -21,6 +19,10 @@ datas = [
 # ---------------------------------------------------------------------------
 hiddenimports = []
 hiddenimports += collect_submodules("openpyxl")
+hiddenimports += [
+    "et_xmlfile",
+    "et_xmlfile.xmlfile",
+]
 
 # ---------------------------------------------------------------------------
 # Excludes – reduce package size by skipping unused Qt bindings
@@ -33,6 +35,13 @@ excludes = [
     "cv2",
     "pandas",
     "numpy",
+    "lxml",
+    "PySide6.QtNetwork",
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtPdf",
+    "PySide6.QtOpenGL",
+    "PySide6.QtVirtualKeyboard",
 ]
 
 # ---------------------------------------------------------------------------
@@ -50,6 +59,28 @@ a = Analysis(
     excludes=excludes,
     noarchive=False,
 )
+
+# Drop clearly unused Qt DLLs, duplicate OpenSSL DLLs, and non-English translations.
+_DROP_BINARIES = (
+    "opengl32sw.dll",
+    "qt6quick",
+    "qt6qml",
+    "qt6pdf",
+    "qt6opengl",
+    "qt6virtualkeyboard",
+    "qt6network",
+    "qtnetwork.pyd",
+    "libcrypto-3-x64.dll",
+    "libssl-3-x64.dll",
+)
+a.binaries = [
+    entry for entry in a.binaries
+    if not any(tok in entry[0].replace("\\", "/").lower() for tok in _DROP_BINARIES)
+]
+a.datas = [
+    entry for entry in a.datas
+    if "pyside6/translations/" not in entry[0].replace("\\", "/").lower()
+]
 
 pyz = PYZ(a.pure)
 

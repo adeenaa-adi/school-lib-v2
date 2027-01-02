@@ -7,6 +7,7 @@ from datetime import datetime
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -25,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import config, utils
+from app import config, database, utils
 from services import (
     ServiceError,
     backup_service,
@@ -762,6 +763,7 @@ class YearEndPromotionWizard(QDialog):
         hv.addLayout(res_kpis)
 
         self.result_label = QLabel("")
+        self.result_label.setTextFormat(Qt.PlainText)
         self.result_label.setWordWrap(True)
         self.result_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.result_label.setStyleSheet(
@@ -1019,20 +1021,26 @@ class YearEndPromotionWizard(QDialog):
         ):
             return
 
-        safety_path = None
+        allow_pending = self.allow_pending_cb.isChecked()
+        self.run_btn.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            safety_path = backup_service.create_safety_backup("auto_before_promotion")
-        except (ServiceError, OSError) as exc:
-            self.step2_error.setText(f"Could not create safety backup: {exc}")
-            return
+            try:
+                safety_path = backup_service.create_safety_backup("auto_before_promotion")
+            except (ServiceError, OSError, database.DatabaseError) as exc:
+                self.step2_error.setText(f"Could not create safety backup: {exc}")
+                return
 
-        try:
-            result = promotion_service.apply_plan(
-                plan, allow_pending_graduation=self.allow_pending_cb.isChecked()
-            )
-        except ServiceError as exc:
-            self.step2_error.setText(str(exc))
-            return
+            try:
+                result = promotion_service.apply_plan(
+                    plan, allow_pending_graduation=allow_pending
+                )
+            except ServiceError as exc:
+                self.step2_error.setText(str(exc))
+                return
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.run_btn.setEnabled(True)
 
         self.applied = True
         self._last_result = result

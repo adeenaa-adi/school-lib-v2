@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import math
 
 from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -30,7 +31,7 @@ from app.config import COLORS
 from services import ServiceError, assistant_service, excel_service, local_llm_service
 from services.assistant_service import ActionChoice, AssistantResponse, PendingAction
 from ui import icons, theme
-from ui.workers import Worker, run_worker
+from ui.workers import Worker, _is_valid, run_worker
 
 _QUICK_PROMPTS = [
     ("Library Health", "library health"),
@@ -107,6 +108,7 @@ class _ConfirmationCard(QFrame):
         )
 
         title = QLabel(self.action.summary)
+        title.setTextFormat(Qt.PlainText)
         title.setWordWrap(True)
         title.setStyleSheet(
             "font-weight: 700; font-size: 12px; color: #0F172A; background: transparent; border: none;"
@@ -146,7 +148,11 @@ class _ConfirmationCard(QFrame):
             self._add_line_row(form, "category", "Category", str(f.get("category", "")), "Optional")
             qty = QSpinBox()
             qty.setRange(0, 1000000)
-            qty.setValue(max(0, int(f.get("total_quantity", 1))))
+            try:
+                q_val = max(0, min(1_000_000, int(f.get("total_quantity", 1))))
+            except (ValueError, TypeError):
+                q_val = 1
+            qty.setValue(q_val)
             qty.setStyleSheet("padding: 4px 8px; font-size: 12px; min-height: 20px; border-radius: 7px;")
             form.addRow(self._label_widget("Qty *"), qty)
             self.field_widgets["total_quantity"] = qty
@@ -155,7 +161,10 @@ class _ConfirmationCard(QFrame):
             price.setDecimals(2)
             price.setPrefix("₹ ")
             try:
-                price.setValue(max(0.0, float(f.get("price", 0.0))))
+                p_val = float(f.get("price", 0.0))
+                if not math.isfinite(p_val):
+                    p_val = 0.0
+                price.setValue(max(0.0, min(999999.99, p_val)))
             except (ValueError, TypeError):
                 price.setValue(0.0)
             price.setStyleSheet("padding: 4px 8px; font-size: 12px; min-height: 20px; border-radius: 7px;")
@@ -171,6 +180,7 @@ class _ConfirmationCard(QFrame):
         body.addLayout(form)
 
         self.status_label = QLabel("")
+        self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet(
             "background: #F1F5F9; color: #64748B; border-radius: 6px; "
@@ -202,6 +212,7 @@ class _ConfirmationCard(QFrame):
 
     def _add_readonly_row(self, form: QFormLayout, label: str, value: str):
         val = QLabel(value or "-")
+        val.setTextFormat(Qt.PlainText)
         val.setWordWrap(True)
         val.setStyleSheet("color: #0F172A; font-size: 12px; font-weight: 500; background: transparent;")
         form.addRow(self._label_widget(label), val)
@@ -284,6 +295,7 @@ class AssistantDrawer(QFrame):
         self._messages: list[QWidget] = []
         self._confirmation_cards: list[_ConfirmationCard] = []
         self._pending_workers: set = set()
+        self._query_gen: int = 0
 
         self.setObjectName("assistantDrawer")
         self.setFixedWidth(360)
@@ -516,16 +528,22 @@ class AssistantDrawer(QFrame):
         self.input_box.setFocus()
 
     def clear_chat(self) -> None:
+        self._query_gen += 1
         for widget in self._messages:
-            self.thread_layout.removeWidget(widget)
-            widget.hide()
-            widget.deleteLater()
+            if _is_valid(widget):
+                self.thread_layout.removeWidget(widget)
+                widget.hide()
+                widget.deleteLater()
         self._messages.clear()
         self._confirmation_cards.clear()
         self._context.reset()
+        self.input_box.setEnabled(True)
+        self.send_btn.setEnabled(True)
         self._add_welcome()
 
     def submit_query(self, text: str) -> None:
+        if self._pending_workers:
+            return
         query = (text or "").strip()
         if not query:
             return
@@ -543,6 +561,7 @@ class AssistantDrawer(QFrame):
             return
 
         # Non-blocking Local AI (Ollama) query with automatic offline fallback.
+        gen = self._query_gen
         self.input_box.setEnabled(False)
         self.send_btn.setEnabled(False)
         thinking = self._build_thinking_pill()
@@ -553,6 +572,8 @@ class AssistantDrawer(QFrame):
 
         def _finish(result):
             self._pending_workers.discard(worker)
+            if not _is_valid(self) or gen != self._query_gen:
+                return
             self._remove_widget(thinking)
             self.input_box.setEnabled(True)
             self.send_btn.setEnabled(True)
@@ -569,6 +590,8 @@ class AssistantDrawer(QFrame):
 
         def _error(_msg):
             self._pending_workers.discard(worker)
+            if not _is_valid(self) or gen != self._query_gen:
+                return
             self._remove_widget(thinking)
             self.input_box.setEnabled(True)
             self.send_btn.setEnabled(True)
@@ -605,8 +628,9 @@ class AssistantDrawer(QFrame):
         return pill
 
     def _remove_widget(self, widget: QWidget) -> None:
-        if widget in self._messages:
-            self._messages.remove(widget)
+        self._messages = [w for w in self._messages if w is not widget and _is_valid(w)]
+        if not _is_valid(widget):
+            return
         self.thread_layout.removeWidget(widget)
         widget.deleteLater()
 
@@ -711,6 +735,7 @@ class AssistantDrawer(QFrame):
         layout.addStretch()
 
         bubble = QLabel(text)
+        bubble.setTextFormat(Qt.PlainText)
         bubble.setWordWrap(True)
         bubble.setTextInteractionFlags(Qt.TextSelectableByMouse)
         bubble.setStyleSheet(
@@ -756,6 +781,7 @@ class AssistantDrawer(QFrame):
         layout.addLayout(micro)
 
         text_lbl = QLabel(response.reply)
+        text_lbl.setTextFormat(Qt.PlainText)
         text_lbl.setWordWrap(True)
         text_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         text_lbl.setStyleSheet("color: #0F172A; font-size: 12.5px; background: transparent;")

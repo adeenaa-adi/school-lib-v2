@@ -151,30 +151,60 @@ def delete_student(student_id: int) -> None:
     """Permanently delete a student and all their history.
 
     Refused if the student has any currently ISSUED books.
+    Recomputes available_quantity for books whose DAMAGED rows are removed.
     All operations run inside a single transaction.
     """
-    student = get_student(student_id)
-    if student is None:
-        raise ServiceError("Student not found.")
-    if get_pending_count(student_id) > 0:
-        raise ServiceError(
-            "This student cannot be deleted because they still have one or "
-            "more books issued. Return all books before deleting the student."
-        )
+    now = utils.now_timestamp()
     try:
         with database.transaction() as conn:
+            student = conn.execute(
+                "SELECT id, name, student_code FROM students WHERE id = ?",
+                (student_id,),
+            ).fetchone()
+            if student is None:
+                raise ServiceError("Student not found.")
+            pending = int(conn.execute(
+                "SELECT COUNT(*) FROM book_issues "
+                "WHERE student_id = ? AND status = 'ISSUED'",
+                (student_id,),
+            ).fetchone()[0])
+            if pending > 0:
+                raise ServiceError(
+                    "This student cannot be deleted because they still have one or "
+                    "more books issued. Return all books before deleting the student."
+                )
+            damaged_books = [
+                r[0] for r in conn.execute(
+                    "SELECT DISTINCT book_id FROM book_issues "
+                    "WHERE student_id = ? AND status = 'DAMAGED'",
+                    (student_id,),
+                ).fetchall()
+            ]
+            name = student["name"]
+            code = student["student_code"]
             conn.execute(
                 "DELETE FROM book_issues WHERE student_id = ?", (student_id,)
             )
             conn.execute(
                 "DELETE FROM students WHERE id = ?", (student_id,)
             )
+            for bid in damaged_books:
+                remaining = int(conn.execute(
+                    "SELECT COUNT(*) FROM book_issues "
+                    "WHERE book_id = ? AND status IN ('ISSUED', 'DAMAGED')",
+                    (bid,),
+                ).fetchone()[0])
+                conn.execute(
+                    "UPDATE books SET available_quantity = MAX(0, total_quantity - ?), "
+                    "updated_at = ? WHERE id = ?",
+                    (remaining, now, bid),
+                )
     except database.DatabaseError as exc:
         raise ServiceError(_friendly_db_error(exc)) from exc
 
     utils.log_activity(
         "STUDENT_DELETED",
-        f"Student deleted: {student['name']} ({student['student_code']})",
+        f"Student deleted: {name} ({code})",
     )
 
 
@@ -231,23 +261,20 @@ def import_students_batch(students: list[dict]) -> dict:
         for d in students
         if (d.get("student_code") or "").strip()
     })
-    try:
-        for i in range(0, len(candidate_codes), 500):
-            chunk = candidate_codes[i:i + 500]
-            placeholders = ",".join("?" * len(chunk))
-            for r in database.fetch_all(
-                f"SELECT * FROM students WHERE UPPER(student_code) IN ({placeholders})",
-                tuple(chunk),
-            ):
-                d = dict(r)
-                existing[(d["student_code"] or "").strip().upper()] = d
-    except database.DatabaseError as exc:
-        raise ServiceError("Unable to load existing students.") from exc
-
     now = utils.now_timestamp()
     t0 = time.perf_counter()
     try:
         with database.transaction() as conn:
+            for i in range(0, len(candidate_codes), 500):
+                chunk = candidate_codes[i:i + 500]
+                placeholders = ",".join("?" * len(chunk))
+                for r in conn.execute(
+                    f"SELECT * FROM students WHERE UPPER(student_code) IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall():
+                    d = dict(r)
+                    existing[(d["student_code"] or "").strip().upper()] = d
+
             for data in students:
                 code = (data.get("student_code") or "").strip().upper()
                 name = (data.get("name") or "").strip()
@@ -257,6 +284,8 @@ def import_students_batch(students: list[dict]) -> dict:
                     error_details.append((code, result.message))
                     continue
 
+                has_class = bool(data.get("has_class", True))
+                has_division = bool(data.get("has_division", True))
                 division = (data.get("division") or "").strip().upper() or None
                 class_name = (data.get("class_name") or "").strip() or None
 
@@ -265,6 +294,10 @@ def import_students_batch(students: list[dict]) -> dict:
                     ex_name = (ex.get("name") or "").strip()
                     ex_class = (ex.get("class_name") or "").strip() or None
                     ex_div = (ex.get("division") or "").strip().upper() or None
+                    if not has_class:
+                        class_name = ex_class
+                    if not has_division:
+                        division = ex_div
 
                     if ex_name == name and ex_class == class_name and ex_div == division:
                         skipped += 1

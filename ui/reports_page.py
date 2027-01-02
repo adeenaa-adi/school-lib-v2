@@ -77,6 +77,7 @@ class ReportsPage(QWidget):
         self._rows = []
         self._student_rows = []
         self._last_date = QDate.currentDate()
+        self._report_gen: int = 0
         self._student_search_timer = QTimer(self)
         self._student_search_timer.setSingleShot(True)
         self._student_search_timer.setInterval(80)
@@ -283,6 +284,8 @@ class ReportsPage(QWidget):
             self._last_date = today
 
     def _on_type_changed(self):
+        self._student_search_timer.stop()
+        self._report_gen += 1
         self._sync_today()
         self._clear_main_table()
         self.export_btn.setEnabled(False)
@@ -355,32 +358,44 @@ class ReportsPage(QWidget):
         date_from = self.date_from.date().toString("yyyy-MM-dd")
         date_to = self.date_to.date().toString("yyyy-MM-dd")
 
-        try:
+        self._report_gen += 1
+        gen = self._report_gen
+        self.status_label.setText("Generating report...")
+        self.export_btn.setEnabled(False)
+
+        def _fetch():
             if report_type in NEEDS_DATE_FILTER:
                 if report_type in DATE_WISE_ONLY:
-                    columns, rows = func(date_from, date_to)
-                else:
-                    columns, rows = func(search, date_from, date_to)
-            else:
-                columns, rows = func(search)
-        except ServiceError as exc:
-            logger.exception("Report generation failed")
-            self.status_label.setText(f"Error: {exc}")
-            return
+                    return func(date_from, date_to)
+                return func(search, date_from, date_to)
+            return func(search)
 
-        self._columns, self._rows = columns, rows
-        shown, total = self._render(columns, rows)
-        self.export_btn.setEnabled(bool(rows))
-        if not total:
-            self.status_label.setText("No records found.")
-        elif shown < total:
-            self.status_label.setText(
-                f"Showing first {shown} of {total} record(s). Refine your search."
-            )
-        else:
-            self.status_label.setText(f"{total} record(s) found.")
+        def on_ok(result):
+            if gen != self._report_gen or self._current_type() != report_type:
+                return
+            columns, rows = result
+            self._columns, self._rows = columns, rows
+            shown, total = self._render(columns, rows)
+            self.export_btn.setEnabled(bool(rows))
+            if not total:
+                self.status_label.setText("No records found.")
+            elif shown < total:
+                self.status_label.setText(
+                    f"Showing first {shown} of {total} record(s). Refine your search."
+                )
+            else:
+                self.status_label.setText(f"{total} record(s) found.")
+
+        def on_err(msg):
+            if gen != self._report_gen:
+                return
+            self.status_label.setText(f"Error: {msg}")
+
+        run_worker(self.main_window or self, _fetch, on_ok, on_err)
 
     def _search_students(self):
+        if self._current_type() != STUDENT_HISTORY_TYPE:
+            return
         text = self.student_search_input.text()
         try:
             students = student_service.get_students(

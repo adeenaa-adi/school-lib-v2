@@ -127,6 +127,14 @@ def return_book(issue_id: int, return_date: str, remarks: str = None) -> None:
                 raise ServiceError(date_check.message)
 
             canon_return = utils.parse_date(return_date).strftime(utils.DATE_FORMAT)
+            # Legacy timestamped issue_date (e.g. "2026-07-01 10:30:00") compares
+            # lexicographically greater than "2026-07-01" in SQLite's CHECK constraint.
+            issue_date_str = str(issue["issue_date"] or "")
+            if (
+                canon_return < issue_date_str
+                and utils.parse_date(canon_return) == utils.parse_date(issue_date_str)
+            ):
+                canon_return = issue_date_str
             trimmed_remarks = "" if remarks is None else str(remarks).strip()
             new_remarks = trimmed_remarks if trimmed_remarks else issue["remarks"]
             updated = conn.execute(
@@ -350,6 +358,8 @@ def _friendly_issue_error(exc: Exception) -> str:
     text = str(exc).lower()
     if "unique" in text:
         return "This student already has this book issued."
+    if "return_date" in text and "check" in text:
+        return "Return date cannot be earlier than the issue date."
     if "check" in text:
         return "Quantity limits prevent this action."
     return "Something went wrong while saving. Please try again."

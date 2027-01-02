@@ -48,13 +48,6 @@ NAV_GROUPS = [
     ]),
 ]
 
-# Flat list preserved for any external reference.
-NAV_ITEMS = [
-    (label, icon_name)
-    for _, items in NAV_GROUPS
-    for _, label, icon_name in items
-]
-
 
 class MainWindow(QMainWindow):
     """Top-level window hosting the sidebar and stacked pages."""
@@ -117,6 +110,7 @@ class MainWindow(QMainWindow):
         text_col.setSpacing(1)
         library_name = self._safe_setting("library_name", "School Library")
         self.brand = QLabel(library_name or "School Library")
+        self.brand.setTextFormat(Qt.PlainText)
         self.brand.setStyleSheet(
             "color: #FFFFFF; font-size: 15px; font-weight: 700; background: transparent;"
         )
@@ -124,6 +118,7 @@ class MainWindow(QMainWindow):
 
         school_name = self._safe_setting("school_name", "ABC Public School")
         self.school_sub = QLabel(school_name or "ABC Public School")
+        self.school_sub.setTextFormat(Qt.PlainText)
         self.school_sub.setStyleSheet(
             "color: #94A3B8; font-size: 11px; background: transparent;"
         )
@@ -272,10 +267,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.stack)
         return wrapper
 
-    @property
-    def pages(self):
-        return [self._ensure_page(i) for i in range(len(self._page_specs))]
-
     def _ensure_page(self, index: int) -> QWidget:
         page = self._pages[index]
         if page is not None:
@@ -292,10 +283,6 @@ class MainWindow(QMainWindow):
         return page
 
     @property
-    def dashboard(self):
-        return self._ensure_page(0)
-
-    @property
     def books(self):
         return self._ensure_page(1)
 
@@ -304,16 +291,8 @@ class MainWindow(QMainWindow):
         return self._ensure_page(2)
 
     @property
-    def issue(self):
-        return self._ensure_page(3)
-
-    @property
     def reports(self):
         return self._ensure_page(5)
-
-    @property
-    def settings(self):
-        return self._ensure_page(6)
 
     def _update_nav_icons(self, active_index: int):
         for idx, icon_name in self._nav_icons.items():
@@ -369,6 +348,7 @@ class MainWindow(QMainWindow):
         self._refresh_top_bar()
         if hasattr(self, "assistant_drawer"):
             self.assistant_drawer.clear_chat()
+            self.assistant_drawer.refresh_mode_badge()
         self._select_page(0)
 
     def _safe_setting(self, key: str, default: str) -> str:

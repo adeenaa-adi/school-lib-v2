@@ -17,10 +17,6 @@ _SELECTED_BG = QColor("#EFF6FF")
 _ACCENT_BAR = QColor(COLORS["primary"])
 
 _BUTTON_STYLES = {
-    "primary": (COLORS["primary"], "#FFFFFF", None, COLORS["primary_hover"]),
-    "success": (COLORS["secondary"], "#FFFFFF", None, COLORS["success_hover"]),
-    "danger": (COLORS["danger"], "#FFFFFF", None, COLORS["danger_hover"]),
-    "secondary": (COLORS["surface"], COLORS["text_primary"], "#D1D5DB", "#F8FAFC"),
     "outline": ("#FFFFFF", "#1E293B", "#D1D5DB", "#F8FAFC"),
     "primary_soft": ("#EFF6FF", "#1D4ED8", "#BFDBFE", "#DBEAFE"),
     "icon_danger": (None, "#64748B", None, "#FEE2E2"),
@@ -75,9 +71,6 @@ class DictTableModel(QAbstractTableModel):
             return self._rows[row]
         return None
 
-    def rows(self) -> list:
-        return self._rows
-
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._rows)
 
@@ -127,6 +120,9 @@ class DictTableModel(QAbstractTableModel):
 
     def sort(self, column: int, order=Qt.AscendingOrder):
         if self._sort_key_fn is None:
+            return
+        if column < 0:
+            self._sort_col = None
             return
         self._sort_col = column
         self._sort_order = order
