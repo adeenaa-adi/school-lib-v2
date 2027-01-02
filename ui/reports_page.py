@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import config
+from app import config, utils
 from services import ServiceError, excel_service, report_service, student_service
 from ui import theme
 from ui.table_helpers import CleanRowDelegate, DictTableModel
@@ -32,6 +32,7 @@ REPORT_TYPES = [
     "Returned Books",
     "Pending Returns",
     "Overdue Books",
+    "Lost / Damaged Books",
     "Students",
     "Student-wise Issue History",
     "Date-wise Issue Report",
@@ -46,6 +47,7 @@ REPORT_MAP = {
     "Returned Books": report_service.report_returned_books,
     "Pending Returns": report_service.report_pending_returns,
     "Overdue Books": report_service.report_overdue,
+    "Lost / Damaged Books": report_service.report_lost_damaged,
     "Students": report_service.report_students,
     "Student-wise Issue History": None,
     "Date-wise Issue Report": report_service.report_date_wise_issue,
@@ -56,8 +58,10 @@ REPORT_MAP = {
 NEEDS_DATE_FILTER = {
     "Issued Books",
     "Returned Books",
+    "Lost / Damaged Books",
     "Date-wise Issue Report",
     "Date-wise Return Report",
+    "Most Issued Books",
 }
 
 DATE_WISE_ONLY = {"Date-wise Issue Report", "Date-wise Return Report"}
@@ -153,6 +157,15 @@ class ReportsPage(QWidget):
         self.date_to.setDisplayFormat("yyyy-MM-dd")
         self.date_to.setDate(QDate.currentDate())
 
+        self.year_label = QLabel("Year:")
+        self.year_label.setObjectName("fieldLabel")
+        self.year_combo = QComboBox()
+        self.year_combo.setMinimumWidth(115)
+        self.year_combo.addItem("All Years", "")
+        self.year_combo.currentIndexChanged.connect(self._on_year_changed)
+
+        t_row.addWidget(self.year_label)
+        t_row.addWidget(self.year_combo)
         t_row.addWidget(self.date_from_label)
         t_row.addWidget(self.date_from)
         t_row.addWidget(self.date_to_label)
@@ -280,6 +293,8 @@ class ReportsPage(QWidget):
         needs_date = report_type in NEEDS_DATE_FILTER
         needs_search = report_type not in DATE_WISE_ONLY and not is_student_history
 
+        self.year_label.setVisible(needs_date)
+        self.year_combo.setVisible(needs_date)
         self.date_from_label.setVisible(needs_date)
         self.date_from.setVisible(needs_date)
         self.date_to_label.setVisible(needs_date)
@@ -291,9 +306,35 @@ class ReportsPage(QWidget):
             self._clear_student_table()
             self._search_students()
 
+    def _refresh_years(self):
+        current = self.year_combo.currentData() or ""
+        self.year_combo.blockSignals(True)
+        self.year_combo.clear()
+        self.year_combo.addItem("All Years", "")
+        for yr in report_service.list_academic_years():
+            self.year_combo.addItem(yr, yr)
+        idx = self.year_combo.findData(current)
+        self.year_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.year_combo.blockSignals(False)
+
+    def _on_year_changed(self):
+        ay = self.year_combo.currentData() or ""
+        if not ay:
+            self.date_from.setDate(QDate(2000, 1, 1))
+            self.date_to.setDate(QDate.currentDate())
+            return
+        rng = utils.academic_year_date_range(ay)
+        if rng is not None:
+            start = QDate.fromString(rng[0], "yyyy-MM-dd")
+            end = QDate.fromString(rng[1], "yyyy-MM-dd")
+            if start.isValid() and end.isValid():
+                self.date_from.setDate(start)
+                self.date_to.setDate(end)
+
     def refresh(self):
         """Auto-load default report on first visit and keep visible report synced."""
         self._sync_today()
+        self._refresh_years()
         if self._current_type() == STUDENT_HISTORY_TYPE:
             self._search_students()
         else:

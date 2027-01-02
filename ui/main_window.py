@@ -378,8 +378,10 @@ class MainWindow(QMainWindow):
             return default
 
     def _refresh_top_bar(self):
-        """Sync school/library branding and date chips across visible pages."""
-        self.school_sub.setText(self._safe_setting("school_name", "ABC Public School"))
+        """Sync school/library branding, academic year, and date chips across visible pages."""
+        school = self._safe_setting("school_name", "ABC Public School")
+        ay = utils.get_academic_year()
+        self.school_sub.setText(f"{school} · AY {ay}")
         self.brand.setText(self._safe_setting("library_name", "School Library"))
         for page in self._pages:
             if page is not None and hasattr(page, "refresh_header_meta"):
@@ -395,7 +397,8 @@ class MainWindow(QMainWindow):
 
         self.brand.setText(library_name or "School Library")
         if school_name:
-            self.school_sub.setText(school_name)
+            ay = (settings.get("academic_year") or utils.get_academic_year()).strip()
+            self.school_sub.setText(f"{school_name} · AY {ay}")
 
         issue_page = self._pages[3]
         if issue_page is not None and hasattr(issue_page, "set_default_due_days"):

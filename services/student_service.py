@@ -194,7 +194,7 @@ def get_pending_count(student_id: int) -> int:
 def get_student_history(student_id: int):
     """Full issue/return history for one student, newest first."""
     query = (
-        "SELECT bi.id AS issue_id, b.title AS book_title, bi.issue_date, "
+        "SELECT bi.id AS issue_id, b.title AS book_title, bi.class_at_issue, bi.issue_date, "
         "bi.due_date, bi.return_date, bi.status, bi.remarks "
         "FROM book_issues bi JOIN books b ON bi.book_id = b.id "
         "WHERE bi.student_id = ? ORDER BY bi.issue_date DESC, bi.id DESC"

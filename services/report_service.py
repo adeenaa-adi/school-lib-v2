@@ -205,12 +205,13 @@ def report_overdue(search: str = ""):
 
 
 def report_student_history(student_id: int):
-    columns = ["Issue ID", "Book Title", "Issue Date", "Due Date",
+    columns = ["Issue ID", "Book Title", "Class", "Issue Date", "Due Date",
                "Return Date", "Remarks"]
     history = student_service.get_student_history(student_id)
     rows = [{
         "issue_id": r.get("issue_id"),
         "book_title": r.get("book_title"),
+        "class_at_issue": r.get("class_at_issue") or "-",
         "issue_date": r.get("issue_date"),
         "due_date": r.get("due_date"),
         "return_date": r.get("return_date"),
@@ -219,17 +220,85 @@ def report_student_history(student_id: int):
     return columns, rows
 
 
-def report_most_issued_books(search: str = ""):
+def report_lost_damaged(search: str = "", date_from: str = None, date_to: str = None):
     try:
         like = utils.like_pattern(search) if search else "%"
+        clauses = [
+            "bi.status IN ('LOST', 'DAMAGED')",
+            "(s.student_code LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\' "
+            "OR b.title LIKE ? ESCAPE '\\')",
+        ]
+        params = [like, like, like]
+        date_from = (date_from or "").strip() or None
+        date_to = (date_to or "").strip() or None
+        if date_from:
+            clauses.append("bi.issue_date >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("bi.issue_date <= ?")
+            params.append(f"{date_to} 23:59:59")
+        where = " AND ".join(clauses)
         rows = database.fetch_all(
-            "SELECT b.id, b.title, b.author, b.category, "
-            "COUNT(bi.id) AS issue_count "
-            "FROM books b LEFT JOIN book_issues bi ON bi.book_id = b.id "
-            "WHERE (b.title LIKE ? ESCAPE '\\' OR b.author LIKE ? ESCAPE '\\' "
-            "OR b.category LIKE ? ESCAPE '\\') "
-            "GROUP BY b.id ORDER BY issue_count DESC, b.title ASC",
-            (like, like, like),
+            f"SELECT bi.id AS issue_id, s.student_code, s.name AS student_name, "
+            f"b.title AS book_title, bi.issue_date, bi.status, bi.remarks "
+            f"FROM book_issues bi JOIN books b ON bi.book_id = b.id "
+            f"JOIN students s ON bi.student_id = s.id WHERE {where} "
+            f"ORDER BY bi.issue_date DESC, bi.id DESC",
+            tuple(params),
+        )
+        columns = ["Issue ID", "Student ID", "Student Name", "Book Title",
+                   "Issue Date", "Status", "Remarks"]
+        return columns, [dict(r) for r in rows]
+    except database.DatabaseError:
+        logger.exception("report_lost_damaged failed")
+        raise ServiceError("Unable to load lost/damaged books report.")
+
+
+def list_academic_years() -> list[str]:
+    """Return distinct academic year labels newest-first for report filters."""
+    years: set[str] = {utils.get_academic_year()}
+    try:
+        for r in database.fetch_all(
+            "SELECT academic_year_from, academic_year_to FROM promotion_runs"
+        ):
+            for val in (r["academic_year_from"], r["academic_year_to"]):
+                cleaned = (val or "").strip()
+                if cleaned:
+                    years.add(cleaned)
+        for r in database.fetch_all(
+            "SELECT DISTINCT issue_date FROM book_issues WHERE issue_date IS NOT NULL"
+        ):
+            d = utils.parse_date(r["issue_date"])
+            if d is not None:
+                years.add(utils.default_academic_year(d))
+    except database.DatabaseError:
+        pass
+    return sorted(years, reverse=True)
+
+
+def report_most_issued_books(search: str = "", date_from: str = None, date_to: str = None):
+    try:
+        like = utils.like_pattern(search) if search else "%"
+        join_clauses = ["bi.book_id = b.id"]
+        params: list = []
+        date_from = (date_from or "").strip() or None
+        date_to = (date_to or "").strip() or None
+        if date_from:
+            join_clauses.append("bi.issue_date >= ?")
+            params.append(date_from)
+        if date_to:
+            join_clauses.append("bi.issue_date <= ?")
+            params.append(f"{date_to} 23:59:59")
+        params.extend([like, like, like])
+        join_sql = " AND ".join(join_clauses)
+        rows = database.fetch_all(
+            f"SELECT b.id, b.title, b.author, b.category, "
+            f"COUNT(bi.id) AS issue_count "
+            f"FROM books b LEFT JOIN book_issues bi ON {join_sql} "
+            f"WHERE (b.title LIKE ? ESCAPE '\\' OR b.author LIKE ? ESCAPE '\\' "
+            f"OR b.category LIKE ? ESCAPE '\\') "
+            f"GROUP BY b.id ORDER BY issue_count DESC, b.title ASC",
+            tuple(params),
         )
         columns = ["ID", "Title", "Author", "Category", "Times Issued"]
         return columns, [dict(r) for r in rows]

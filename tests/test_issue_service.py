@@ -143,3 +143,56 @@ def _add_student(db, code, name):
         "class_name": "10",
         "division": "A",
     })
+
+
+class TestLostDamagedAndClassAtIssue:
+    def test_damaged_copy_not_restored_when_other_copy_returned(self, fresh_db, sample_book, sample_student):
+        s2 = _add_student(fresh_db, "STU002", "Meera")
+        i1 = issue_service.issue_book(sample_student["id"], sample_book["id"], "2026-07-01", "2026-07-08")
+        i2 = issue_service.issue_book(s2, sample_book["id"], "2026-07-01", "2026-07-08")
+        assert book_service.get_book(sample_book["id"])["available_quantity"] == 3
+
+        issue_service.mark_damaged(i1, "torn cover")
+        b = book_service.get_book(sample_book["id"])
+        assert b["total_quantity"] == 5
+        assert b["available_quantity"] == 3
+
+        # Returning the healthy copy must NOT restore the damaged one.
+        issue_service.return_book(i2, "2026-07-05")
+        b = book_service.get_book(sample_book["id"])
+        assert b["total_quantity"] == 5
+        assert b["available_quantity"] == 4
+
+        # Double mark_damaged is rejected.
+        with pytest.raises(ServiceError):
+            issue_service.mark_damaged(i1)
+
+    def test_mark_lost_reduces_total_and_rejects_double_mark(self, fresh_db, sample_book, sample_student):
+        from services import report_service
+        i1 = issue_service.issue_book(sample_student["id"], sample_book["id"], "2026-07-01", "2026-07-08")
+        issue_service.mark_lost(i1, "lost in transit")
+
+        b = book_service.get_book(sample_book["id"])
+        assert b["total_quantity"] == 4
+        assert b["available_quantity"] == 4
+        stats = report_service.dashboard_summary()
+        assert stats["total_books"] == 4
+        assert stats["available_books"] == 4
+        assert stats["issued_books"] == 0
+
+        with pytest.raises(ServiceError):
+            issue_service.mark_lost(i1)
+
+    def test_get_pending_for_students(self, fresh_db, sample_book, sample_student):
+        i1 = issue_service.issue_book(sample_student["id"], sample_book["id"], "2026-07-01", "2026-07-08")
+        rows = issue_service.get_pending_for_students([sample_student["id"]])
+        assert [r["issue_id"] for r in rows] == [i1]
+        assert issue_service.get_pending_for_students([]) == []
+
+    def test_class_at_issue_preserved_after_promotion(self, fresh_db, sample_book, sample_student):
+        issue_service.issue_book(sample_student["id"], sample_book["id"], "2026-07-01", "2026-07-08")
+        student_service.update_student(sample_student["id"], {
+            "student_code": "STU001", "name": "Rahul", "class_name": "11", "division": "A",
+        })
+        hist = student_service.get_student_history(sample_student["id"])
+        assert hist[0]["class_at_issue"] == "10"

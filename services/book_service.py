@@ -182,8 +182,9 @@ def update_book(book_id: int, data: dict) -> None:
             f"Total quantity cannot be less than currently issued copies ({issued})."
         )
 
-    # Keep issued count constant: available = total - issued.
-    new_available = new_total - issued
+    # Keep issued and damaged copies unavailable.
+    unavailable = get_unavailable_count(book_id)
+    new_available = max(0, new_total - unavailable)
 
     author = (data.get("author") or "").strip() or None
     category = (data.get("category") or "").strip() or None
@@ -268,6 +269,20 @@ def get_issued_count(book_id: int) -> int:
     return int(val)
 
 
+def get_unavailable_count(book_id: int) -> int:
+    """How many copies of this book are unavailable (ISSUED or DAMAGED)."""
+    try:
+        val = database.fetch_value(
+            "SELECT COUNT(*) FROM book_issues "
+            "WHERE book_id = ? AND status IN ('ISSUED', 'DAMAGED')",
+            (book_id,),
+            default=0,
+        )
+    except database.DatabaseError as exc:
+        raise ServiceError("Unable to load unavailable count.") from exc
+    return int(val)
+
+
 # ---------------------------------------------------------------------------
 # Duplicate-aware import (used by Excel import)
 # ---------------------------------------------------------------------------
@@ -309,6 +324,7 @@ def import_books_batch(books: list[dict]) -> dict:
         if (d.get("title") or "").strip()
     })
     issued_counts = {}
+    unavailable_counts = {}
     try:
         for i in range(0, len(candidate_keys), 500):
             chunk = candidate_keys[i:i + 500]
@@ -324,12 +340,16 @@ def import_books_batch(books: list[dict]) -> dict:
             chunk = existing_ids[i:i + 500]
             placeholders = ",".join("?" * len(chunk))
             for r in database.fetch_all(
-                f"SELECT book_id, COUNT(*) FROM book_issues "
-                f"WHERE status = 'ISSUED' AND book_id IN ({placeholders}) "
+                f"SELECT book_id, "
+                f"SUM(CASE WHEN status = 'ISSUED' THEN 1 ELSE 0 END), "
+                f"COUNT(*) "
+                f"FROM book_issues "
+                f"WHERE status IN ('ISSUED', 'DAMAGED') AND book_id IN ({placeholders}) "
                 f"GROUP BY book_id",
                 tuple(chunk),
             ):
-                issued_counts[r[0]] = r[1]
+                issued_counts[r[0]] = int(r[1] or 0)
+                unavailable_counts[r[0]] = int(r[2] or 0)
     except database.DatabaseError as exc:
         raise ServiceError("Unable to load existing books.") from exc
 
@@ -411,11 +431,12 @@ def import_books_batch(books: list[dict]) -> dict:
                         results.append((row_number, "skipped",
                                         "Book already exists and no values changed."))
                         continue
+                    unavailable = unavailable_counts.get(existing_book["id"], issued)
                     conn.execute(
                         "UPDATE books SET title = ?, author = ?, category = ?, "
                         "total_quantity = ?, available_quantity = ?, book_key = ?, "
                         "price = ?, stock_no = ?, updated_at = ? WHERE id = ?",
-                        (title, author, category, total, total - issued,
+                        (title, author, category, total, max(0, total - unavailable),
                          key, price, stock_no, now, existing_book["id"]),
                     )
                     existing_book["total_quantity"] = total

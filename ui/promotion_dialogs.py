@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QStackedWidget,
@@ -23,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import utils
-from services import ServiceError, backup_service, excel_service, promotion_service, student_service
+from services import ServiceError, backup_service, excel_service, issue_service, promotion_service, student_service
 from ui import theme
 from ui.workers import run_worker
 
@@ -460,14 +461,12 @@ class YearEndPromotionWizard(QDialog):
         )
 
     def _open_pending_books(self):
-        # Wired to PendingBooksDialog in Phase 2.
         if not self._current_plan or not self._current_plan["blocked_students"]:
             return
-        theme.show_info(
-            self,
-            "Please return pending books from Return Book before graduating these students.",
-            "Pending Books",
-        )
+        ids = [int(s["student_id"]) for s in self._current_plan["blocked_students"]]
+        dlg = PendingBooksDialog(ids, self)
+        dlg.exec()
+        self._rebuild_preview()
 
     def _run_promotion(self):
         if not self._current_plan:
@@ -517,8 +516,160 @@ class YearEndPromotionWizard(QDialog):
         self.stack.setCurrentIndex(2)
 
     def _import_new_admissions(self):
-        # Wired in Phase 3.
-        theme.show_info(self, "Use Student Management → Import Excel to add new admissions.")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select New Admissions Excel File", "", "Excel Files (*.xlsx *.xlsm)"
+        )
+        if not path:
+            return
+
+        def on_ok(summary):
+            theme.show_info(self, summary.as_text(), "Admissions Import Summary")
+            if self.main_window is not None and hasattr(self.main_window, "refresh_all"):
+                self.main_window.refresh_all()
+
+        def on_err(msg):
+            theme.show_error(self, msg)
+
+        run_worker(
+            self.main_window or self,
+            excel_service.import_students,
+            on_ok,
+            on_err,
+            path,
+        )
+
+
+class PendingBooksDialog(QDialog):
+    """Resolve unreturned books (Return / Mark Lost / Mark Damaged) before graduating."""
+
+    def __init__(self, student_ids: list[int], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Resolve Pending Books")
+        self.setMinimumSize(760, 420)
+        self._student_ids = [int(s) for s in (student_ids or ())]
+        self._rows: list[dict] = []
+        self.resolved_any = False
+        self._build_ui()
+        self._reload()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+
+        title = QLabel("Resolve Pending Books Before Graduation")
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+
+        hint = QLabel(
+            "Return each book, mark it Lost (reduces total stock by 1), "
+            "or mark it Damaged (keeps total stock, stays unavailable)."
+        )
+        hint.setObjectName("hintLabel")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        card = QFrame()
+        card.setObjectName("card")
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(0, 0, 0, 0)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels([
+            "Student", "Book", "Issue Date", "Due Date", "Actions"
+        ])
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionMode(QTableWidget.NoSelection)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.Fixed)
+        self.table.setColumnWidth(4, 270)
+        cv.addWidget(self.table)
+        layout.addWidget(card, 1)
+
+        self.empty_label = QLabel("")
+        self.empty_label.setObjectName("hintLabel")
+        layout.addWidget(self.empty_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        close_btn = theme.make_button("Done", "primary")
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+    def _reload(self):
+        try:
+            self._rows = issue_service.get_pending_for_students(self._student_ids)
+        except ServiceError as exc:
+            theme.show_error(self, str(exc))
+            self._rows = []
+
+        self.table.setRowCount(0)
+        for rec in self._rows:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            self.table.setRowHeight(r, 44)
+            stu_lbl = f"{rec['student_name']} ({rec['student_code']})"
+            self.table.setItem(r, 0, QTableWidgetItem(stu_lbl))
+            self.table.setItem(r, 1, QTableWidgetItem(rec["book_title"]))
+            self.table.setItem(r, 2, QTableWidgetItem(utils.format_display_date(rec.get("issue_date"))))
+            self.table.setItem(r, 3, QTableWidgetItem(utils.format_display_date(rec.get("due_date"))))
+
+            wrap = QWidget()
+            hl = QHBoxLayout(wrap)
+            hl.setContentsMargins(6, 4, 6, 4)
+            hl.setSpacing(6)
+            issue_id = int(rec["issue_id"])
+            ret_btn = theme.make_button("Return", "secondary")
+            ret_btn.clicked.connect(lambda _=False, iid=issue_id: self._do_return(iid))
+            lost_btn = theme.make_button("Lost", "danger")
+            lost_btn.clicked.connect(lambda _=False, iid=issue_id: self._do_mark(iid, "lost"))
+            dmg_btn = theme.make_button("Damaged", "secondary")
+            dmg_btn.clicked.connect(lambda _=False, iid=issue_id: self._do_mark(iid, "damaged"))
+            hl.addWidget(ret_btn)
+            hl.addWidget(lost_btn)
+            hl.addWidget(dmg_btn)
+            self.table.setCellWidget(r, 4, wrap)
+
+        if not self._rows:
+            self.empty_label.setText("All pending books for these students are resolved.")
+        else:
+            self.empty_label.setText(f"{len(self._rows)} pending book(s) remaining.")
+
+    def _do_return(self, issue_id: int):
+        try:
+            issue_service.return_book(issue_id, utils.today_str())
+            self.resolved_any = True
+        except ServiceError as exc:
+            theme.show_error(self, str(exc))
+            return
+        self._reload()
+
+    def _do_mark(self, issue_id: int, kind: str):
+        title = "Mark Book Lost" if kind == "lost" else "Mark Book Damaged"
+        prompt = (
+            "Optional remark (marking LOST reduces total stock by 1):"
+            if kind == "lost"
+            else "Optional remark (marking DAMAGED keeps total stock but unavailable):"
+        )
+        remarks, ok = QInputDialog.getText(self, title, prompt)
+        if not ok:
+            return
+        try:
+            if kind == "lost":
+                issue_service.mark_lost(issue_id, remarks)
+            else:
+                issue_service.mark_damaged(issue_id, remarks)
+            self.resolved_any = True
+        except ServiceError as exc:
+            theme.show_error(self, str(exc))
+            return
+        self._reload()
 
 
 class PromotionHistoryDialog(QDialog):

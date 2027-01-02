@@ -124,7 +124,10 @@ class SettingsPage(QWidget):
         names_row.addLayout(lib_box, 1)
         v.addLayout(names_row)
 
-        # Compact Default Loan Period
+        # Compact Default Loan Period + Academic Year side by side
+        period_row = QHBoxLayout()
+        period_row.setSpacing(14)
+
         due_box = QVBoxLayout()
         due_box.setSpacing(5)
         due_box.addWidget(self._field_label("Default Loan Period"))
@@ -136,7 +139,21 @@ class SettingsPage(QWidget):
         due_hint = QLabel("Applied automatically when issuing books")
         due_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
         due_box.addWidget(due_hint)
-        v.addLayout(due_box)
+        period_row.addLayout(due_box)
+
+        ay_box = QVBoxLayout()
+        ay_box.setSpacing(5)
+        ay_box.addWidget(self._field_label("Academic Year"))
+        self.academic_year_input = QLineEdit()
+        self.academic_year_input.setPlaceholderText("e.g. 2026-27")
+        self.academic_year_input.setFixedWidth(155)
+        ay_box.addWidget(self.academic_year_input)
+        ay_hint = QLabel("June–May label used in reports & promotion")
+        ay_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        ay_box.addWidget(ay_hint)
+        period_row.addLayout(ay_box)
+        period_row.addStretch()
+        v.addLayout(period_row)
 
         # Backup Folder
         bpath_box = QVBoxLayout()
@@ -417,6 +434,7 @@ class SettingsPage(QWidget):
         self.school_input.setText(settings.get("school_name", ""))
         self.library_input.setText(settings.get("library_name", ""))
         self.due_input.setValue(utils.get_int_setting("default_due_days", 7, 1, 365))
+        self.academic_year_input.setText(utils.get_academic_year())
         self.backup_path_input.setText(settings.get("backup_path", ""))
         self.export_path_input.setText(settings.get("export_path", ""))
         self.auto_backup_checkbox.setChecked(
@@ -442,6 +460,7 @@ class SettingsPage(QWidget):
     def _save_settings(self):
         auto_backup_val = "1" if self.auto_backup_checkbox.isChecked() else "0"
         retention_val = str(self.retention_input.value())
+        academic_year_val = self.academic_year_input.text().strip() or utils.default_academic_year()
         ai_mode_val = str(self.ai_mode_combo.currentData() or "offline")
         ollama_url_val = (
             self.ollama_url_input.text().strip() or config.DEFAULT_SETTINGS["ollama_url"]
@@ -451,6 +470,7 @@ class SettingsPage(QWidget):
             utils.set_setting("school_name", self.school_input.text().strip())
             utils.set_setting("library_name", self.library_input.text().strip())
             utils.set_setting("default_due_days", self.due_input.value())
+            utils.set_setting("academic_year", academic_year_val)
             utils.set_setting("backup_path", self.backup_path_input.text().strip())
             utils.set_setting("export_path", self.export_path_input.text().strip())
             utils.set_setting("auto_backup_on_exit", auto_backup_val)
@@ -465,6 +485,7 @@ class SettingsPage(QWidget):
             "school_name": self.school_input.text().strip(),
             "library_name": self.library_input.text().strip(),
             "default_due_days": str(self.due_input.value()),
+            "academic_year": academic_year_val,
             "backup_path": self.backup_path_input.text().strip(),
             "export_path": self.export_path_input.text().strip(),
             "auto_backup_on_exit": auto_backup_val,

@@ -177,9 +177,9 @@ class StudentHistoryDialog(QDialog):
         card.setObjectName("card")
         cv = QVBoxLayout(card)
         cv.setContentsMargins(0, 0, 0, 0)
-        table = QTableWidget(0, 5)
+        table = QTableWidget(0, 6)
         table.setHorizontalHeaderLabels(
-            ["Book Title", "Issue Date", "Due Date", "Return Date", "Remarks"]
+            ["Book Title", "Class", "Issue Date", "Due Date", "Return Date", "Remarks"]
         )
         table.setShowGrid(False)
         table.verticalHeader().setVisible(False)
@@ -200,11 +200,12 @@ class StudentHistoryDialog(QDialog):
             r = table.rowCount()
             table.insertRow(r)
             table.setItem(r, 0, QTableWidgetItem(rec.get("book_title") or ""))
-            table.setItem(r, 1, QTableWidgetItem(utils.format_display_date(rec.get("issue_date"))))
-            table.setItem(r, 2, QTableWidgetItem(utils.format_display_date(rec.get("due_date"))))
-            table.setItem(r, 3, QTableWidgetItem(utils.format_display_date(rec.get("return_date"))))
-            table.setItem(r, 4, QTableWidgetItem(rec.get("remarks") or ""))
-        for col, w in ((0, 230), (1, 105), (2, 105), (3, 105), (4, 150)):
+            table.setItem(r, 1, QTableWidgetItem(rec.get("class_at_issue") or "-"))
+            table.setItem(r, 2, QTableWidgetItem(utils.format_display_date(rec.get("issue_date"))))
+            table.setItem(r, 3, QTableWidgetItem(utils.format_display_date(rec.get("due_date"))))
+            table.setItem(r, 4, QTableWidgetItem(utils.format_display_date(rec.get("return_date"))))
+            table.setItem(r, 5, QTableWidgetItem(rec.get("remarks") or ""))
+        for col, w in ((0, 210), (1, 70), (2, 100), (3, 100), (4, 100), (5, 140)):
             table.setColumnWidth(col, w)
 
         close = theme.make_button("Close", "secondary")

@@ -63,14 +63,15 @@ def issue_book(student_id: int, book_id: int, issue_date: str,
 
             cursor = conn.execute(
                 "INSERT INTO book_issues (book_id, student_id, issue_date, "
-                "due_date, return_date, status, remarks, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, NULL, 'ISSUED', ?, ?, ?)",
+                "due_date, return_date, status, remarks, class_at_issue, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, NULL, 'ISSUED', ?, ?, ?, ?)",
                 (
                     book_id,
                     student_id,
                     issue_date,
                     due_date or None,
                     (remarks or "").strip() or None,
+                    (student["class_name"] or "").strip() or None,
                     now,
                     now,
                 ),
@@ -136,11 +137,11 @@ def return_book(issue_id: int, return_date: str, remarks: str = None) -> None:
             if updated.rowcount != 1:
                 raise ServiceError("This book has already been returned.")
 
-            # Recompute availability from active issues so over-issued books
-            # (active > total) never inflate available_quantity.
+            # Recompute availability from active + damaged issues so over-issued
+            # or damaged books never inflate available_quantity.
             remaining = conn.execute(
                 "SELECT COUNT(*) FROM book_issues "
-                "WHERE book_id = ? AND status = 'ISSUED'",
+                "WHERE book_id = ? AND status IN ('ISSUED', 'DAMAGED')",
                 (issue["book_id"],),
             ).fetchone()[0]
             conn.execute(
@@ -152,6 +153,117 @@ def return_book(issue_id: int, return_date: str, remarks: str = None) -> None:
         raise ServiceError(_friendly_issue_error(exc)) from exc
 
     utils.log_activity("BOOK_RETURNED", f"Issue id={issue_id} returned")
+
+
+def mark_lost(issue_id: int, remarks: str = None) -> None:
+    """Mark an ISSUED book as LOST and reduce total_quantity by 1."""
+    if not issue_id:
+        raise ServiceError("Please select an issued book record.")
+
+    now = utils.now_timestamp()
+    try:
+        with database.transaction() as conn:
+            issue = conn.execute(
+                "SELECT * FROM book_issues WHERE id = ?", (issue_id,)
+            ).fetchone()
+            if issue is None:
+                raise ServiceError("Issue record not found.")
+            if issue["status"] != "ISSUED":
+                raise ServiceError(
+                    f"This issue record is marked {issue['status']} and cannot be marked lost."
+                )
+
+            trimmed_remarks = "" if remarks is None else str(remarks).strip()
+            new_remarks = trimmed_remarks if trimmed_remarks else issue["remarks"]
+            updated = conn.execute(
+                "UPDATE book_issues SET status = 'LOST', remarks = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'ISSUED'",
+                (new_remarks, now, issue_id),
+            )
+            if updated.rowcount != 1:
+                raise ServiceError("This issue record is no longer active.")
+
+            unavailable = conn.execute(
+                "SELECT COUNT(*) FROM book_issues "
+                "WHERE book_id = ? AND status IN ('ISSUED', 'DAMAGED')",
+                (issue["book_id"],),
+            ).fetchone()[0]
+            conn.execute(
+                "UPDATE books SET "
+                "total_quantity = MAX(0, total_quantity - 1), "
+                "available_quantity = MAX(0, MAX(0, total_quantity - 1) - ?), "
+                "updated_at = ? WHERE id = ?",
+                (unavailable, now, issue["book_id"]),
+            )
+    except database.DatabaseError as exc:
+        raise ServiceError(_friendly_issue_error(exc)) from exc
+
+    utils.log_activity("BOOK_LOST", f"Issue id={issue_id} marked LOST")
+
+
+def mark_damaged(issue_id: int, remarks: str = None) -> None:
+    """Mark an ISSUED book as DAMAGED (keeps total_quantity, does not restore availability)."""
+    if not issue_id:
+        raise ServiceError("Please select an issued book record.")
+
+    now = utils.now_timestamp()
+    try:
+        with database.transaction() as conn:
+            issue = conn.execute(
+                "SELECT * FROM book_issues WHERE id = ?", (issue_id,)
+            ).fetchone()
+            if issue is None:
+                raise ServiceError("Issue record not found.")
+            if issue["status"] != "ISSUED":
+                raise ServiceError(
+                    f"This issue record is marked {issue['status']} and cannot be marked damaged."
+                )
+
+            trimmed_remarks = "" if remarks is None else str(remarks).strip()
+            new_remarks = trimmed_remarks if trimmed_remarks else issue["remarks"]
+            updated = conn.execute(
+                "UPDATE book_issues SET status = 'DAMAGED', remarks = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'ISSUED'",
+                (new_remarks, now, issue_id),
+            )
+            if updated.rowcount != 1:
+                raise ServiceError("This issue record is no longer active.")
+    except database.DatabaseError as exc:
+        raise ServiceError(_friendly_issue_error(exc)) from exc
+
+    utils.log_activity("BOOK_DAMAGED", f"Issue id={issue_id} marked DAMAGED")
+
+
+def get_pending_for_students(student_ids: list[int]) -> list[dict]:
+    """All ISSUED records for the given student IDs, with overdue days."""
+    ids = [int(sid) for sid in (student_ids or ()) if sid]
+    if not ids:
+        return []
+    today = utils.today_str()
+    result: list[dict] = []
+    try:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            ph = ",".join("?" * len(chunk))
+            rows = database.fetch_all(
+                "SELECT bi.id AS issue_id, s.id AS student_id, s.student_code, "
+                "s.name AS student_name, s.class_name, s.division, "
+                "b.id AS book_id, b.title AS book_title, "
+                "bi.issue_date, bi.due_date, bi.status "
+                "FROM book_issues bi "
+                "JOIN books b ON bi.book_id = b.id "
+                "JOIN students s ON bi.student_id = s.id "
+                f"WHERE bi.status = 'ISSUED' AND s.id IN ({ph}) "
+                "ORDER BY s.name ASC, bi.due_date IS NULL, bi.due_date ASC",
+                tuple(chunk),
+            )
+            for row in rows:
+                item = dict(row)
+                item["overdue_days"] = utils.overdue_days(item.get("due_date"), today)
+                result.append(item)
+    except database.DatabaseError:
+        raise ServiceError("Could not load pending books for selected students.")
+    return result
 
 
 def get_pending_returns(search: str = "", limit: int = None):

@@ -124,6 +124,12 @@ class DashboardPage(QWidget):
         title_col.addWidget(subtitle)
         header_row.addLayout(title_col, 1)
 
+        self.ay_pill = theme.make_pill(
+            f"AY {utils.get_academic_year()}",
+            bg="#EFF6FF", fg="#1D4ED8", border="#BFDBFE",
+        )
+        header_row.addWidget(self.ay_pill)
+
         self.date_pill = theme.make_pill(
             utils.format_display_date(utils.today_str()),
             bg="#FFFFFF", fg="#334155", icon_name="calendar", border="#E2E8F0",
@@ -331,6 +337,7 @@ class DashboardPage(QWidget):
         return None
 
     def refresh_header_meta(self):
+        self.ay_pill.text_label.setText(f"AY {utils.get_academic_year()}")
         self.date_pill.text_label.setText(utils.format_display_date(utils.today_str()))
 
     # -- Data --------------------------------------------------------------

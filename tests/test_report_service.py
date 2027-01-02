@@ -195,3 +195,42 @@ class TestReportService:
         summary = report_service.dashboard_summary()
         assert summary["total_books"] == 0
         assert summary["total_students"] == 0
+
+    def test_report_lost_damaged(self, fresh_db, sample_book, sample_student):
+        from services.book_service import add_book
+        from services.issue_service import issue_book, mark_damaged, mark_lost
+
+        b2 = add_book({"title": "Chemistry", "total_quantity": 2})
+        i1 = issue_book(sample_student["id"], sample_book["id"], "2026-07-01", "2026-07-08")
+        i2 = issue_book(sample_student["id"], b2, "2026-08-01", "2026-08-08")
+        mark_lost(i1, "missing")
+        mark_damaged(i2, "water damage")
+
+        cols, rows = report_service.report_lost_damaged()
+        assert "Status" in cols
+        assert len(rows) == 2
+
+        _, filtered = report_service.report_lost_damaged(search="Chemistry")
+        assert len(filtered) == 1 and filtered[0]["status"] == "DAMAGED"
+
+        _, ranged = report_service.report_lost_damaged(date_from="2026-07-01", date_to="2026-07-31")
+        assert len(ranged) == 1 and ranged[0]["status"] == "LOST"
+
+    def test_report_student_history_includes_class_and_year_filters(self, fresh_db, sample_book, sample_student):
+        from services.issue_service import issue_book, return_book
+        from app import utils
+
+        utils.set_setting("academic_year", "2026-27")
+        i1 = issue_book(sample_student["id"], sample_book["id"], "2025-07-10", "2025-07-17")
+        return_book(i1, "2025-07-15")
+        issue_book(sample_student["id"], sample_book["id"], "2026-07-10", "2026-07-17")
+
+        cols, hist = report_service.report_student_history(sample_student["id"])
+        assert "Class" in cols
+        assert hist[0]["class_at_issue"] == "10"
+
+        years = report_service.list_academic_years()
+        assert "2026-27" in years and "2025-26" in years
+
+        _, y26 = report_service.report_most_issued_books(date_from="2026-06-01", date_to="2027-05-31")
+        assert y26[0]["issue_count"] == 1
