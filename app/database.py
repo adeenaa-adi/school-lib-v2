@@ -16,7 +16,7 @@ from app import config, utils
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _local = threading.local()
 _conn_lock = threading.Lock()
@@ -180,6 +180,7 @@ def initialize_database() -> None:
             )
             _setup_books_fts(conn, rebuild=False)
             _setup_v7_perf(conn, rebuild=False)
+            _setup_v8_promotion(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
         else:
@@ -651,6 +652,58 @@ def _migrate_v6_to_v7(conn):
     logger.info("Migration v6→v7: added library_stats, issue indexes, and students_fts")
 
 
+def _setup_v8_promotion(conn) -> None:
+    """Create promotion audit tables, book_issues.class_at_issue, and default academic_year."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(book_issues)").fetchall()}
+    if "class_at_issue" not in cols:
+        conn.execute("ALTER TABLE book_issues ADD COLUMN class_at_issue TEXT")
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS promotion_runs ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "academic_year_from TEXT, "
+        "academic_year_to TEXT, "
+        "created_at TEXT NOT NULL, "
+        "status TEXT NOT NULL DEFAULT 'APPLIED' CHECK (status IN ('APPLIED', 'UNDONE')), "
+        "undone_at TEXT, "
+        "summary TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS promotion_changes ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "run_id INTEGER NOT NULL, "
+        "student_id INTEGER, "
+        "student_code TEXT NOT NULL, "
+        "student_name TEXT NOT NULL, "
+        "old_class TEXT, "
+        "old_division TEXT, "
+        "old_status TEXT NOT NULL, "
+        "new_class TEXT, "
+        "new_division TEXT, "
+        "new_status TEXT NOT NULL, "
+        "FOREIGN KEY (run_id) REFERENCES promotion_runs(id) ON DELETE CASCADE, "
+        "FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE SET NULL)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_promotion_changes_run_id "
+        "ON promotion_changes(run_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_promotion_changes_student_id "
+        "ON promotion_changes(student_id)"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (setting_key, setting_value) VALUES (?, ?)",
+        ("academic_year", utils.default_academic_year()),
+    )
+
+
+def _migrate_v7_to_v8(conn):
+    """Add promotion log tables, book_issues.class_at_issue, and academic_year setting."""
+    _setup_v8_promotion(conn)
+    logger.info("Migration v7→v8: added promotion_runs, promotion_changes, class_at_issue, academic_year")
+
+
 _MIGRATIONS: dict = {
     2: _migrate_v1_to_v2,
     3: _migrate_v2_to_v3,
@@ -658,6 +711,7 @@ _MIGRATIONS: dict = {
     5: _migrate_v4_to_v5,
     6: _migrate_v5_to_v6,
     7: _migrate_v6_to_v7,
+    8: _migrate_v7_to_v8,
 }
 
 

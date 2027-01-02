@@ -76,3 +76,20 @@ class TestRowToDict:
         result = utils.row_to_dict(d)
         assert result == d
         assert result is not d  # should be a copy
+
+
+class TestAcademicYearHelpers:
+    def test_default_academic_year_june_boundary(self):
+        assert utils.default_academic_year(date(2026, 5, 31)) == "2025-26"
+        assert utils.default_academic_year(date(2026, 6, 1)) == "2026-27"
+        assert utils.default_academic_year(date(2027, 1, 2)) == "2026-27"
+
+    def test_next_academic_year(self):
+        assert utils.next_academic_year("2026-27") == "2027-28"
+        assert utils.next_academic_year("2099-00") == "2100-01"
+        assert utils.next_academic_year("custom") == "custom"
+        assert utils.next_academic_year("") == ""
+
+    def test_academic_year_date_range(self):
+        assert utils.academic_year_date_range("2026-27") == ("2026-06-01", "2027-05-31")
+        assert utils.academic_year_date_range("bad") is None

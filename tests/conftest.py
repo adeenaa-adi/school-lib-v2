@@ -68,7 +68,7 @@ def fresh_db(db_path):
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA foreign_keys = ON")
     # Delete order respects FK constraints (book_issues references books/students).
-    for table in ("book_issues", "activity_logs", "settings", "books", "students"):
+    for table in ("promotion_changes", "promotion_runs", "book_issues", "activity_logs", "settings", "books", "students"):
         conn.execute(f"DELETE FROM {table}")
     conn.commit()
     conn.close()
@@ -78,6 +78,7 @@ def fresh_db(db_path):
     utils.set_setting("default_due_days", "7")
     utils.set_setting("backup_path", "backups")
     utils.set_setting("export_path", "exports")
+    utils.set_setting("academic_year", utils.default_academic_year())
     yield db_path
 
 

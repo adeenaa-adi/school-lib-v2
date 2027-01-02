@@ -6,7 +6,7 @@ import tempfile
 
 import pytest
 
-from app import config, database
+from app import config, database, utils
 
 
 # ---------------------------------------------------------------------------
@@ -545,7 +545,7 @@ class TestMigrationPaths:
         database.initialize_database()
 
         conn = database.get_connection()
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
         stats = conn.execute(
             "SELECT total_books, available_books, total_students, issued_books "
             "FROM library_stats WHERE id = 1"
@@ -989,3 +989,55 @@ class TestMigrationRollback:
         conn = database.get_connection()
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
         conn.close()
+
+
+class TestMigrationV7ToV8:
+    """Verify v8 promotion tables, class_at_issue column, and academic_year."""
+
+    def test_fresh_db_has_v8_schema(self, db_path):
+        conn = database.get_connection()
+        try:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+            tables = {
+                r[0] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            assert "promotion_runs" in tables
+            assert "promotion_changes" in tables
+            cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(book_issues)").fetchall()
+            }
+            assert "class_at_issue" in cols
+            ay = conn.execute(
+                "SELECT setting_value FROM settings WHERE setting_key='academic_year'"
+            ).fetchone()
+            assert ay is not None and ay[0] == utils.default_academic_year()
+        finally:
+            conn.close()
+
+    def test_migrate_v7_to_v8_preserves_existing_data(self, db_path):
+        conn = database.get_connection()
+        conn.execute(
+            "INSERT INTO students (student_code, name, class_name, division, status, created_at, updated_at) "
+            "VALUES ('STU1', 'Asha', '9', 'A', 'ACTIVE', 'now', 'now')"
+        )
+        conn.execute("PRAGMA user_version = 7")
+        conn.commit()
+        conn.close()
+
+        database.initialize_database()
+
+        conn = database.get_connection()
+        try:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+            row = conn.execute(
+                "SELECT name, class_name FROM students WHERE student_code='STU1'"
+            ).fetchone()
+            assert row is not None and row["name"] == "Asha" and row["class_name"] == "9"
+            cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(book_issues)").fetchall()
+            }
+            assert "class_at_issue" in cols
+        finally:
+            conn.close()

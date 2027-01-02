@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS book_issues (
     status TEXT NOT NULL DEFAULT 'ISSUED'
         CHECK (status IN ('ISSUED', 'RETURNED', 'LOST', 'DAMAGED')),
     remarks TEXT,
+    class_at_issue TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
 
@@ -101,6 +102,35 @@ CREATE TABLE IF NOT EXISTS migration_audit (
 );
 
 -- ---------------------------------------------------------------------------
+-- promotion_runs / promotion_changes: year-end promotion audit trail and undo
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS promotion_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    academic_year_from TEXT,
+    academic_year_to TEXT,
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'APPLIED' CHECK (status IN ('APPLIED', 'UNDONE')),
+    undone_at TEXT,
+    summary TEXT
+);
+
+CREATE TABLE IF NOT EXISTS promotion_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    student_id INTEGER,
+    student_code TEXT NOT NULL,
+    student_name TEXT NOT NULL,
+    old_class TEXT,
+    old_division TEXT,
+    old_status TEXT NOT NULL,
+    new_class TEXT,
+    new_division TEXT,
+    new_status TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES promotion_runs(id) ON DELETE CASCADE,
+    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE SET NULL
+);
+
+-- ---------------------------------------------------------------------------
 -- Prevent the same student holding the same book twice at once.
 -- Partial unique index only applies while status = 'ISSUED'.
 -- ---------------------------------------------------------------------------
@@ -128,6 +158,9 @@ CREATE INDEX IF NOT EXISTS idx_issues_status ON book_issues(status);
 CREATE INDEX IF NOT EXISTS idx_issues_issue_date ON book_issues(issue_date);
 CREATE INDEX IF NOT EXISTS idx_issues_due_date ON book_issues(due_date);
 CREATE INDEX IF NOT EXISTS idx_issues_return_date ON book_issues(return_date);
+
+CREATE INDEX IF NOT EXISTS idx_promotion_changes_run_id ON promotion_changes(run_id);
+CREATE INDEX IF NOT EXISTS idx_promotion_changes_student_id ON promotion_changes(student_id);
 
 -- ---------------------------------------------------------------------------
 -- Default settings (only inserted if not already present)

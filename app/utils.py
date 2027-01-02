@@ -67,6 +67,45 @@ def format_display_date(value: str) -> str:
     return parsed.strftime("%d %b %Y")
 
 
+_AY_RE = re.compile(r"^(\d{4})-(\d{2})$")
+
+
+def default_academic_year(today=None) -> str:
+    """Return the June-start academic year label (e.g. '2026-27')."""
+    d = today if today is not None else datetime.now().date()
+    start = d.year if d.month >= 6 else d.year - 1
+    return f"{start}-{(start + 1) % 100:02d}"
+
+
+def next_academic_year(label: str) -> str:
+    """Increment a 'YYYY-YY' academic year label by one year."""
+    cleaned = (label or "").strip()
+    m = _AY_RE.match(cleaned)
+    if not m:
+        return cleaned
+    start = int(m.group(1)) + 1
+    return f"{start}-{(start + 1) % 100:02d}"
+
+
+def academic_year_date_range(label: str) -> tuple[str, str] | None:
+    """Return ('YYYY-06-01', '(YYYY+1)-05-31') for a 'YYYY-YY' label, or None."""
+    cleaned = (label or "").strip()
+    m = _AY_RE.match(cleaned)
+    if not m:
+        return None
+    start = int(m.group(1))
+    return (f"{start}-06-01", f"{start + 1}-05-31")
+
+
+def get_academic_year() -> str:
+    """Return the configured academic year, falling back to today's default."""
+    try:
+        val = (get_setting("academic_year", "") or "").strip()
+    except database.DatabaseError:
+        val = ""
+    return val or default_academic_year()
+
+
 # ---------------------------------------------------------------------------
 # Settings helpers (settings table)
 # ---------------------------------------------------------------------------
