@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -158,7 +158,8 @@ class _StepIndicator(QWidget):
         self._current = index
         for idx, (circle, lbl) in enumerate(zip(self._circles, self._texts)):
             if idx < index:
-                circle.setText("✓")
+                circle.setText("")
+                circle.setPixmap(icons.svg_pixmap("check", "#FFFFFF", 13))
                 circle.setStyleSheet(
                     "background: #16A34A; color: #FFFFFF; border-radius: 12px; "
                     "font-size: 12px; font-weight: 700;"
@@ -167,6 +168,7 @@ class _StepIndicator(QWidget):
                     "color: #15803D; font-size: 12px; font-weight: 600; background: transparent;"
                 )
             elif idx == index:
+                circle.setPixmap(QPixmap())
                 circle.setText(str(idx + 1))
                 circle.setStyleSheet(
                     f"background: {config.COLORS['primary']}; color: #FFFFFF; "
@@ -177,6 +179,7 @@ class _StepIndicator(QWidget):
                     "font-weight: 700; background: transparent;"
                 )
             else:
+                circle.setPixmap(QPixmap())
                 circle.setText(str(idx + 1))
                 circle.setStyleSheet(
                     "background: #E2E8F0; color: #64748B; border-radius: 12px; "
@@ -451,7 +454,7 @@ class YearEndPromotionWizard(QDialog):
         for info in self._classes:
             r = self.mapping_table.rowCount()
             self.mapping_table.insertRow(r)
-            self.mapping_table.setRowHeight(r, 50)
+            self.mapping_table.setRowHeight(r, 54)
             self.mapping_table.setItem(r, 0, _bold_item(info["class_name"]))
 
             a_item = QTableWidgetItem(str(info["active_count"]))
@@ -467,18 +470,20 @@ class YearEndPromotionWizard(QDialog):
             self.mapping_table.setItem(r, 2, p_item)
 
             combo = QComboBox()
+            combo.setStyleSheet("padding: 4px 10px; min-height: 18px;")
             for _, label in self._ACTIONS:
                 combo.addItem(label)
             combo.setCurrentIndex(action_to_idx.get(info["suggested_action"], 2))
 
             target = QLineEdit(info["suggested_next"])
+            target.setStyleSheet("padding: 4px 10px; min-height: 18px;")
             target.setPlaceholderText("New class name")
             target.setEnabled(info["suggested_action"] == "promote")
             combo.currentIndexChanged.connect(
                 lambda idx, edit=target: edit.setEnabled(idx == 0)
             )
-            self.mapping_table.setCellWidget(r, 3, _wrap_cell(combo))
-            self.mapping_table.setCellWidget(r, 4, _wrap_cell(target))
+            self.mapping_table.setCellWidget(r, 3, _wrap_cell(combo, margins=(8, 6, 8, 6)))
+            self.mapping_table.setCellWidget(r, 4, _wrap_cell(target, margins=(8, 6, 8, 6)))
             self._row_controls.append((info, combo, target))
 
         if self._classes:
@@ -542,7 +547,7 @@ class YearEndPromotionWizard(QDialog):
         for info in self._div_rows:
             r = self.div_table.rowCount()
             self.div_table.insertRow(r)
-            self.div_table.setRowHeight(r, 46)
+            self.div_table.setRowHeight(r, 50)
             self.div_table.setItem(r, 0, _bold_item(info["class_name"]))
             d_item = QTableWidgetItem(info["division"] or "—")
             d_item.setTextAlignment(Qt.AlignCenter)
@@ -551,9 +556,10 @@ class YearEndPromotionWizard(QDialog):
             c_item.setTextAlignment(Qt.AlignCenter)
             self.div_table.setItem(r, 2, c_item)
             new_div = QLineEdit(info["division"])
+            new_div.setStyleSheet("padding: 4px 10px; min-height: 18px;")
             new_div.setPlaceholderText("Keep / new division")
             new_div.textChanged.connect(self._update_div_tab_badge)
-            self.div_table.setCellWidget(r, 3, _wrap_cell(new_div))
+            self.div_table.setCellWidget(r, 3, _wrap_cell(new_div, margins=(8, 6, 8, 6)))
             self._div_controls.append((info, new_div))
         cv.addWidget(self.div_table, 1)
         return card
@@ -1146,14 +1152,15 @@ class PendingBooksDialog(QDialog):
             self.table.setItemDelegateForColumn(col, CleanRowDelegate(self.table))
         hdr = self.table.horizontalHeader()
         hdr.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(0, QHeaderView.Fixed)
         hdr.setSectionResizeMode(1, QHeaderView.Stretch)
         hdr.setSectionResizeMode(2, QHeaderView.Fixed)
         hdr.setSectionResizeMode(3, QHeaderView.Fixed)
         hdr.setSectionResizeMode(4, QHeaderView.Fixed)
+        self.table.setColumnWidth(0, 190)
         self.table.setColumnWidth(2, 110)
         self.table.setColumnWidth(3, 110)
-        self.table.setColumnWidth(4, 285)
+        self.table.setColumnWidth(4, 260)
         self.content_stack.addWidget(self.table)
 
         self.content_stack.addWidget(
@@ -1190,7 +1197,7 @@ class PendingBooksDialog(QDialog):
         for rec in self._rows:
             r = self.table.rowCount()
             self.table.insertRow(r)
-            self.table.setRowHeight(r, 50)
+            self.table.setRowHeight(r, 54)
             stu_lbl = f"{rec['student_name']} ({rec['student_code']})"
             self.table.setItem(r, 0, _bold_item(stu_lbl))
             self.table.setItem(r, 1, QTableWidgetItem(rec["book_title"]))
@@ -1210,11 +1217,15 @@ class PendingBooksDialog(QDialog):
             hl.setContentsMargins(8, 6, 8, 6)
             hl.setSpacing(6)
             issue_id = int(rec["issue_id"])
-            ret_btn = theme.make_button("Return", "secondary", icon_name="check", icon_size=14)
+            btn_css = "padding: 4px 10px; min-height: 18px; font-size: 12px;"
+            ret_btn = theme.make_button("Return", "secondary", icon_name="check", icon_size=13)
+            ret_btn.setStyleSheet(btn_css)
             ret_btn.clicked.connect(lambda _=False, iid=issue_id: self._do_return(iid))
             lost_btn = theme.make_button("Lost", "dangerOutline")
+            lost_btn.setStyleSheet(btn_css)
             lost_btn.clicked.connect(lambda _=False, iid=issue_id: self._do_mark(iid, "lost"))
             dmg_btn = theme.make_button("Damaged", "secondary")
+            dmg_btn.setStyleSheet(btn_css)
             dmg_btn.clicked.connect(lambda _=False, iid=issue_id: self._do_mark(iid, "damaged"))
             hl.addWidget(ret_btn)
             hl.addWidget(lost_btn)
@@ -1280,8 +1291,8 @@ class PromotionHistoryDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Promotion History")
-        self.resize(980, 620)
-        self.setMinimumSize(860, 540)
+        self.resize(1040, 640)
+        self.setMinimumSize(920, 560)
         self.did_undo = False
         self._runs: list[dict] = []
         self._change_meta: list[dict] = []
@@ -1346,23 +1357,25 @@ class PromotionHistoryDialog(QDialog):
         rv.setSpacing(0)
 
         r_head = QFrame()
+        r_head.setObjectName("runsCardHeader")
         r_head.setStyleSheet(
-            "background: #F8FAFC; border: none; border-bottom: 1px solid #E5E7EB; "
-            "border-top-left-radius: 12px; border-top-right-radius: 12px;"
+            "QFrame#runsCardHeader { background: #F8FAFC; border: none; "
+            "border-bottom: 1px solid #E5E7EB; "
+            "border-top-left-radius: 12px; border-top-right-radius: 12px; }"
         )
         rh_l = QVBoxLayout(r_head)
         rh_l.setContentsMargins(16, 12, 16, 12)
         rh_l.setSpacing(2)
         rh_t = QLabel("PROMOTION RUNS")
-        rh_t.setStyleSheet("color: #475569; font-size: 11px; font-weight: 700; letter-spacing: 0.5px;")
+        rh_t.setStyleSheet("color: #475569; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; background: transparent; border: none;")
         rh_s = QLabel("Click a run to inspect student changes")
-        rh_s.setStyleSheet("color: #64748B; font-size: 11px;")
+        rh_s.setStyleSheet("color: #64748B; font-size: 11px; background: transparent; border: none;")
         rh_l.addWidget(rh_t)
         rh_l.addWidget(rh_s)
         rv.addWidget(r_head)
 
         self.runs_table = QTableWidget(0, 4)
-        self.runs_table.setHorizontalHeaderLabels(["RUN", "ACADEMIC YEAR", "CHANGES", "STATUS"])
+        self.runs_table.setHorizontalHeaderLabels(["RUN", "ACADEMIC YEAR", "COUNT", "STATUS"])
         self.runs_table.setShowGrid(False)
         self.runs_table.verticalHeader().setVisible(False)
         self.runs_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -1379,12 +1392,12 @@ class PromotionHistoryDialog(QDialog):
         rh.setSectionResizeMode(1, QHeaderView.Stretch)
         rh.setSectionResizeMode(2, QHeaderView.Fixed)
         rh.setSectionResizeMode(3, QHeaderView.Fixed)
-        self.runs_table.setColumnWidth(0, 62)
-        self.runs_table.setColumnWidth(2, 76)
-        self.runs_table.setColumnWidth(3, 102)
+        self.runs_table.setColumnWidth(0, 54)
+        self.runs_table.setColumnWidth(2, 68)
+        self.runs_table.setColumnWidth(3, 98)
         self.runs_table.itemSelectionChanged.connect(self._on_run_selected)
         rv.addWidget(self.runs_table, 1)
-        sl.addWidget(runs_card, 40)
+        sl.addWidget(runs_card, 42)
 
         # Right card: Selected run details
         det_card = QFrame()
@@ -1394,9 +1407,11 @@ class PromotionHistoryDialog(QDialog):
         dv.setSpacing(0)
 
         d_head = QFrame()
+        d_head.setObjectName("detailCardHeader")
         d_head.setStyleSheet(
-            "background: #F8FAFC; border: none; border-bottom: 1px solid #E5E7EB; "
-            "border-top-left-radius: 12px; border-top-right-radius: 12px;"
+            "QFrame#detailCardHeader { background: #F8FAFC; border: none; "
+            "border-bottom: 1px solid #E5E7EB; "
+            "border-top-left-radius: 12px; border-top-right-radius: 12px; }"
         )
         dh_l = QVBoxLayout(d_head)
         dh_l.setContentsMargins(16, 12, 16, 12)
@@ -1404,19 +1419,25 @@ class PromotionHistoryDialog(QDialog):
         dt_row = QHBoxLayout()
         self.detail_title = QLabel("Select a promotion run")
         self.detail_title.setStyleSheet(
-            f"color: {config.COLORS['text_primary']}; font-size: 14px; font-weight: 700;"
+            f"color: {config.COLORS['text_primary']}; font-size: 14px; font-weight: 700; "
+            "background: transparent; border: none;"
         )
         dt_row.addWidget(self.detail_title, 1)
         self.detail_status_pill = theme.make_pill("—", bg="#F1F5F9", fg="#475569")
+        self.detail_status_pill.setObjectName("detailStatusPill")
         dt_row.addWidget(self.detail_status_pill)
         dh_l.addLayout(dt_row)
         self.detail_meta = QLabel("")
-        self.detail_meta.setStyleSheet("color: #64748B; font-size: 12px;")
+        self.detail_meta.setStyleSheet("color: #64748B; font-size: 12px; background: transparent; border: none;")
         dh_l.addWidget(self.detail_meta)
         dv.addWidget(d_head)
 
         d_bar = QFrame()
-        d_bar.setStyleSheet("background: #FFFFFF; border: none; border-bottom: 1px solid #F1F5F9;")
+        d_bar.setObjectName("detailFilterBar")
+        d_bar.setStyleSheet(
+            "QFrame#detailFilterBar { background: #FFFFFF; border: none; "
+            "border-bottom: 1px solid #F1F5F9; }"
+        )
         db_row = QHBoxLayout(d_bar)
         db_row.setContentsMargins(14, 10, 14, 10)
         db_row.setSpacing(8)
@@ -1458,7 +1479,7 @@ class PromotionHistoryDialog(QDialog):
         self.changes_table.setColumnWidth(3, 102)
         self.changes_table.setColumnWidth(4, 110)
         dv.addWidget(self.changes_table, 1)
-        sl.addWidget(det_card, 60)
+        sl.addWidget(det_card, 58)
 
         self.body_stack.addWidget(split)
         c_layout.addWidget(self.body_stack, 1)
@@ -1515,10 +1536,12 @@ class PromotionHistoryDialog(QDialog):
             f"{run.get('created_at') or ''}  ·  {run.get('summary') or ''}"
         )
         bg, fg = theme._BADGE_STYLES.get(status, ("#F1F5F9", "#475569"))
-        self.detail_status_pill.setStyleSheet(f"background: {bg}; border: none; border-radius: 14px;")
+        self.detail_status_pill.setStyleSheet(
+            f"QFrame#detailStatusPill {{ background: {bg}; border: none; border-radius: 12px; }}"
+        )
         self.detail_status_pill.text_label.setText(status)
         self.detail_status_pill.text_label.setStyleSheet(
-            f"color: {fg}; font-size: 11px; font-weight: 700; background: transparent;"
+            f"color: {fg}; font-size: 11px; font-weight: 700; background: transparent; border: none;"
         )
 
         changes = promotion_service.get_run_changes(run["id"])

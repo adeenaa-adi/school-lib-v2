@@ -119,10 +119,18 @@ class MainWindow(QMainWindow):
         school_name = self._safe_setting("school_name", "ABC Public School")
         self.school_sub = QLabel(school_name or "ABC Public School")
         self.school_sub.setTextFormat(Qt.PlainText)
+        self.school_sub.setWordWrap(False)
         self.school_sub.setStyleSheet(
             "color: #94A3B8; font-size: 11px; background: transparent;"
         )
         text_col.addWidget(self.school_sub)
+
+        ay = utils.get_academic_year()
+        self.ay_sub = QLabel(f"Academic Year {ay}")
+        self.ay_sub.setStyleSheet(
+            "color: #60A5FA; font-size: 11px; font-weight: 600; background: transparent;"
+        )
+        text_col.addWidget(self.ay_sub)
         brand_row.addLayout(text_col, 1)
         layout.addWidget(brand_wrap)
 
@@ -361,7 +369,8 @@ class MainWindow(QMainWindow):
         """Sync school/library branding, academic year, and date chips across visible pages."""
         school = self._safe_setting("school_name", "ABC Public School")
         ay = utils.get_academic_year()
-        self.school_sub.setText(f"{school} · AY {ay}")
+        self.school_sub.setText(school)
+        self.ay_sub.setText(f"Academic Year {ay}")
         self.brand.setText(self._safe_setting("library_name", "School Library"))
         for page in self._pages:
             if page is not None and hasattr(page, "refresh_header_meta"):
@@ -377,8 +386,9 @@ class MainWindow(QMainWindow):
 
         self.brand.setText(library_name or "School Library")
         if school_name:
-            ay = (settings.get("academic_year") or utils.get_academic_year()).strip()
-            self.school_sub.setText(f"{school_name} · AY {ay}")
+            self.school_sub.setText(school_name)
+        ay = (settings.get("academic_year") or utils.get_academic_year()).strip()
+        self.ay_sub.setText(f"Academic Year {ay}")
 
         issue_page = self._pages[3]
         if issue_page is not None and hasattr(issue_page, "set_default_due_days"):

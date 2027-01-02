@@ -241,7 +241,7 @@ class StudentsPage(QWidget):
         title_col.setSpacing(3)
         title = QLabel("Student Management")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("Manage student records, class rollovers, and issue history.")
+        subtitle = QLabel("Manage student records and class rollovers.")
         subtitle.setObjectName("pageSubtitle")
         title_col.addWidget(title)
         title_col.addWidget(subtitle)
