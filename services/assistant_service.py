@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 
 from app import config, database, utils
-from services import ServiceError, backup_service, book_service, issue_service, nlu_model, report_service, student_service
+from services import ServiceError, backup_service, book_service, issue_service, nlu_model, promotion_service, report_service, student_service
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -2178,6 +2178,9 @@ def _dispatch_nlu_intent(
     if intent == "help":
         return _handle_help(norm)
     if intent == "safety_blocked":
+        norm_tokens = set(norm.split())
+        if "preview" in norm_tokens and (norm_tokens & {"promote", "promotion", "rollover", "graduate"}):
+            return _handle_promotion_preview(resolved_raw, norm, ctx)
         blocked = _check_safety_block(norm)
         if blocked is not None:
             return blocked
@@ -2474,6 +2477,95 @@ def _handle_category_books(norm_text: str) -> AssistantResponse | None:
     )
 
 
+def _handle_promotion_preview(
+    raw_text: str, norm_text: str, ctx: ConversationContext
+) -> AssistantResponse:
+    """Read-only preview of year-end promotion; NEVER mutates the database."""
+    cls, div = _extract_class_division(raw_text)
+    summary = student_service.get_class_summary()
+    if cls:
+        summary = [
+            it for it in summary
+            if it["class_name"].strip().lower() == cls.strip().lower()
+        ]
+        if not summary:
+            return AssistantResponse(
+                reply=f"No active students found in Class {cls} to preview for promotion.",
+                nav_target=(2, "Open Students"),
+                pending_action=None,
+            )
+
+    mappings = [
+        {
+            "from_class": it["class_name"],
+            "action": it["suggested_action"],
+            "to_class": it["suggested_next"],
+        }
+        for it in summary
+        if it["suggested_action"] != "skip"
+    ]
+    if not mappings:
+        return AssistantResponse(
+            reply=(
+                "No automatic promotion mapping was found for those classes. "
+                "Open Student Management → Year-End Promotion to configure them."
+            ),
+            nav_target=(2, "Open Students"),
+            pending_action=None,
+        )
+
+    plan = promotion_service.build_plan(mappings)
+    changes = plan["changes"]
+    if div:
+        changes = [
+            c for c in changes
+            if (c.get("old_division") or "").upper() == div.upper()
+        ]
+
+    if not changes:
+        return AssistantResponse(
+            reply="No promotion changes to preview. Open Student Management → Year-End Promotion to customize.",
+            nav_target=(2, "Open Students"),
+            pending_action=None,
+        )
+
+    display_rows = []
+    for c in changes[:MAX_PREVIEW_ROWS]:
+        old_cd = f"{c.get('old_class') or ''} {c.get('old_division') or ''}".strip()
+        new_cd = (
+            "Graduated"
+            if c["action"] == "graduate"
+            else f"{c.get('new_class') or ''} {c.get('new_division') or ''}".strip()
+        )
+        display_rows.append({
+            "student_code": c["student_code"],
+            "student_name": c["student_name"],
+            "old_cd": old_cd,
+            "new_cd": new_cd,
+            "pending_count": c["pending_count"],
+        })
+
+    exp_cols, exp_rows = promotion_service.export_plan_rows(plan)
+    scope = _scope_label(cls, div)
+    reply = (
+        f"Promotion Preview{scope} (AY {plan['academic_year_from']} → {plan['academic_year_to']}): "
+        f"{plan['promote_count']} to promote, {plan['graduate_count']} to graduate, "
+        f"{plan['blocked_count']} blocked by pending books.\n"
+        "This is a read-only preview — use Student Management → Year-End Promotion to run it."
+    )
+    return AssistantResponse(
+        reply=reply,
+        rows=display_rows,
+        columns=["ID", "Student", "From", "To", "Pending"],
+        row_keys=["student_code", "student_name", "old_cd", "new_cd", "pending_count"],
+        export_title=f"Promotion Preview{scope}",
+        export_columns=exp_cols,
+        export_rows=exp_rows,
+        nav_target=(2, "Open Students"),
+        pending_action=None,
+    )
+
+
 def handle_query(text: str, context: ConversationContext | None = None) -> AssistantResponse:
     """Process a natural-language query or command and return a response."""
     raw = (text or "").strip()
@@ -2554,6 +2646,10 @@ def handle_query(text: str, context: ConversationContext | None = None) -> Assis
         or ("help" in tokens and len(norm_words) <= 4)
     ):
         return _handle_help(norm)
+
+    # Read-only promotion preview is allowed BEFORE the destructive safety block.
+    if "preview" in tokens and (tokens & {"promote", "promotion", "rollover", "graduate"}):
+        return _handle_promotion_preview(resolved_raw, norm, ctx)
 
     blocked = _check_safety_block(norm)
     if blocked is not None:

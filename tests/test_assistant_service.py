@@ -806,3 +806,26 @@ def test_power_analytics_and_suggestions(fresh_db, sample_student):
 
     hi = assistant_service.handle_query("hi")
     assert len(hi.suggestions) >= 2
+
+
+def test_promotion_preview_read_only_and_safety_preserved(fresh_db, sample_student):
+    student_service.add_student({
+        "student_code": "STU002", "name": "Meera", "class_name": "9", "division": "B",
+    })
+    res_cls = assistant_service.handle_query("promotion preview for class 10")
+    assert res_cls.pending_action is None
+    assert res_cls.nav_target == (2, "Open Students")
+    assert len(res_cls.rows) == 1
+    assert res_cls.rows[0]["student_code"] == "STU001"
+    assert "11" in res_cls.rows[0]["new_cd"]
+    # Pure read: student stays in class 10
+    assert student_service.get_student(sample_student["id"])["class_name"] == "10"
+
+    res_all = assistant_service.handle_query("preview promotion")
+    assert res_all.pending_action is None
+    assert len(res_all.rows) == 2
+
+    for blocked_prompt in ("promote class 10", "run promotion", "graduate class 12"):
+        b = assistant_service.handle_query(blocked_prompt)
+        assert b.pending_action is None
+        assert "disabled" in b.reply.lower()
