@@ -109,3 +109,60 @@ def test_academic_year_ui_and_report_filter(qt_app, fresh_db, sample_book, sampl
 
     hd = StudentHistoryDialog(None, sample_student)
     assert hd.findChildren(object)  # dialog builds cleanly with Class column
+
+
+def test_redesigned_stepper_filters_and_empty_states(qt_app, fresh_db, sample_book, monkeypatch):
+    from services import issue_service
+    from ui.promotion_dialogs import (
+        PendingBooksDialog,
+        PromotionHistoryDialog,
+        YearEndPromotionWizard,
+    )
+
+    # Empty promotion history shows empty state page (index 0).
+    hist_empty = PromotionHistoryDialog()
+    assert hist_empty.body_stack.currentIndex() == 0
+    assert hist_empty.undo_btn.isEnabled() is False
+
+    s1 = student_service.add_student({
+        "student_code": "S10", "name": "Aarav", "class_name": "9", "division": "A",
+    })
+    s2 = student_service.add_student({
+        "student_code": "S11", "name": "Diya", "class_name": "9", "division": "A",
+    })
+    monkeypatch.setattr(theme, "confirm", lambda *a, **k: True)
+    monkeypatch.setattr(theme, "show_info", lambda *a, **k: None)
+    monkeypatch.setattr(theme, "show_error", lambda *a, **k: None)
+
+    wiz = YearEndPromotionWizard()
+    assert wiz.stepper._current == 0
+    wiz._go_to_preview()
+    assert wiz.stepper._current == 1
+    assert wiz.preview_table.rowCount() == 2
+
+    # Search hides non-matching row without dropping rowCount.
+    wiz.preview_search.setText("aarav")
+    assert wiz.preview_table.rowCount() == 2
+    assert wiz.preview_table.isRowHidden(0) is False
+    assert wiz.preview_table.isRowHidden(1) is True
+    wiz.preview_search.clear()
+
+    wiz._run_promotion()
+    assert wiz.stepper._current == 2
+
+    # History switches to master-detail view (index 1) and filters changes.
+    hist = PromotionHistoryDialog()
+    assert hist.body_stack.currentIndex() == 1
+    assert hist.changes_table.rowCount() == 2
+    hist.history_search.setText("diya")
+    assert hist.changes_table.isRowHidden(0) is True
+    assert hist.changes_table.isRowHidden(1) is False
+
+    # PendingBooksDialog switches to resolved empty state (index 1).
+    iid = issue_service.issue_book(s1, sample_book["id"], "2026-07-01", "2026-07-08")
+    pdlg = PendingBooksDialog([s1])
+    assert pdlg.content_stack.currentIndex() == 0
+    pdlg._do_return(iid)
+    assert pdlg.content_stack.currentIndex() == 1
+    assert pdlg.remaining_pill.text_label.text() == "All Resolved"
+    assert s2 > 0

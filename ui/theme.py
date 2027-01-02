@@ -42,6 +42,13 @@ _BADGE_STYLES = {
     "Overdue": ("#FEE2E2", "#B91C1C"),
     "LOST": ("#FEE2E2", "#B91C1C"),
     "DAMAGED": ("#FEF3C7", "#B45309"),
+    "APPLIED": ("#DCFCE7", "#15803D"),
+    "UNDONE": ("#F1F5F9", "#475569"),
+    "Promoted": ("#DBEAFE", "#1D4ED8"),
+    "Graduated": ("#F3E8FF", "#7E22CE"),
+    "Ready": ("#DCFCE7", "#15803D"),
+    "Blocked": ("#FEE2E2", "#B91C1C"),
+    "Excluded": ("#FEF3C7", "#B45309"),
 }
 
 _CATEGORY_KNOWN = {
