@@ -1,15 +1,16 @@
-"""Student Management page: list, search, filter, add/edit, delete,
-view issue history, and Excel import/export."""
+"""Student Management page: unified search/filter card, history, promotion, Excel."""
 
 import logging
 
 from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -24,7 +25,13 @@ from PySide6.QtWidgets import (
 from app import config, utils
 from services import ServiceError, backup_service, excel_service, student_service
 from ui import theme
-from ui.table_helpers import ActionButtonsDelegate, BadgeDelegate, DictTableModel
+from ui.table_helpers import (
+    ActionButtonsDelegate,
+    BadgeDelegate,
+    CleanRowDelegate,
+    DictTableModel,
+    StockCodeDelegate,
+)
 from ui.workers import run_worker
 
 logger = logging.getLogger(__name__)
@@ -37,15 +44,19 @@ class StudentFormDialog(QDialog):
         super().__init__(parent)
         self.student = student
         self.setWindowTitle("Edit Student" if student else "Add Student")
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(460)
         self._build_ui()
         if student:
             self._load(student)
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 22, 22, 22)
-        layout.setSpacing(12)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(14)
+
+        heading = QLabel("Edit Student Details" if self.student else "Add New Student")
+        heading.setObjectName("sectionTitle")
+        layout.addWidget(heading)
 
         form = QFormLayout()
         form.setSpacing(10)
@@ -146,9 +157,10 @@ class StudentHistoryDialog(QDialog):
     def __init__(self, parent, student: dict):
         super().__init__(parent)
         self.setWindowTitle(f"Issue History — {student.get('name')}")
-        self.setMinimumSize(640, 400)
+        self.setMinimumSize(660, 420)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
 
         heading = QLabel(
             f"{student.get('name')}  ·  {student.get('student_code')}  ·  "
@@ -157,13 +169,19 @@ class StudentHistoryDialog(QDialog):
         heading.setObjectName("sectionTitle")
         layout.addWidget(heading)
 
+        card = QFrame()
+        card.setObjectName("card")
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(0, 0, 0, 0)
         table = QTableWidget(0, 5)
         table.setHorizontalHeaderLabels(
             ["Book Title", "Issue Date", "Due Date", "Return Date", "Remarks"]
         )
+        table.setShowGrid(False)
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QTableWidget.NoEditTriggers)
-        layout.addWidget(table)
+        cv.addWidget(table)
+        layout.addWidget(card, 1)
 
         try:
             history = student_service.get_student_history(student["id"])
@@ -171,7 +189,9 @@ class StudentHistoryDialog(QDialog):
             history = []
             layout.addWidget(QLabel(f"Unable to load history: {exc}"))
         if not history:
-            layout.addWidget(QLabel("This student has no issue history yet."))
+            lbl = QLabel("This student has no issue history yet.")
+            lbl.setObjectName("hintLabel")
+            layout.addWidget(lbl)
         for rec in history:
             r = table.rowCount()
             table.insertRow(r)
@@ -180,7 +200,7 @@ class StudentHistoryDialog(QDialog):
             table.setItem(r, 2, QTableWidgetItem(utils.format_display_date(rec.get("due_date"))))
             table.setItem(r, 3, QTableWidgetItem(utils.format_display_date(rec.get("return_date"))))
             table.setItem(r, 4, QTableWidgetItem(rec.get("remarks") or ""))
-        for col, w in ((0, 250), (1, 120), (2, 120), (3, 120), (4, 180)):
+        for col, w in ((0, 230), (1, 105), (2, 105), (3, 105), (4, 150)):
             table.setColumnWidth(col, w)
 
         close = theme.make_button("Close", "secondary")
@@ -203,14 +223,14 @@ class YearEndPromotionDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Year-End Class Promotion")
-        self.setMinimumSize(720, 480)
+        self.setMinimumSize(740, 490)
         self._row_controls = []
         self._classes = student_service.get_class_summary()
         self._build_ui()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(12)
 
         title = QLabel("Year-End Class Promotion / Rollover")
@@ -225,10 +245,16 @@ class YearEndPromotionDialog(QDialog):
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
+        card = QFrame()
+        card.setObjectName("card")
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(0, 0, 0, 0)
+
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels([
             "Current Class", "Active", "Pending Books", "Action", "Target Class"
         ])
+        self.table.setShowGrid(False)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionMode(QTableWidget.NoSelection)
@@ -238,13 +264,13 @@ class YearEndPromotionDialog(QDialog):
         header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.Fixed)
         header.setSectionResizeMode(4, QHeaderView.Stretch)
-        self.table.setColumnWidth(3, 190)
+        self.table.setColumnWidth(3, 195)
 
         action_to_idx = {key: idx for idx, (key, _) in enumerate(self._ACTIONS)}
         for info in self._classes:
             r = self.table.rowCount()
             self.table.insertRow(r)
-            self.table.setRowHeight(r, 44)
+            self.table.setRowHeight(r, 46)
             self.table.setItem(r, 0, QTableWidgetItem(info["class_name"]))
             active_item = QTableWidgetItem(str(info["active_count"]))
             active_item.setTextAlignment(Qt.AlignCenter)
@@ -268,7 +294,8 @@ class YearEndPromotionDialog(QDialog):
             self.table.setCellWidget(r, 4, target)
             self._row_controls.append((info, combo, target))
 
-        layout.addWidget(self.table, 1)
+        cv.addWidget(self.table)
+        layout.addWidget(card, 1)
 
         self.allow_pending_cb = QCheckBox(
             "Allow graduating students who still have unreturned books"
@@ -375,7 +402,7 @@ class YearEndPromotionDialog(QDialog):
 class StudentsPage(QWidget):
     """Student Management screen."""
 
-    COLUMNS = ["Student ID", "Name", "Class", "Division", "Status", "Actions"]
+    COLUMNS = ["STUDENT ID", "NAME", "CLASS", "DIVISION", "STATUS", "ACTIONS"]
 
     def __init__(self, main_window):
         super().__init__()
@@ -385,47 +412,70 @@ class StudentsPage(QWidget):
     def _build_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(14)
+        layout.setSpacing(16)
 
+        header_row = QHBoxLayout()
+        header_row.setSpacing(10)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
         title = QLabel("Student Management")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("Manage student records and view issue history.")
+        subtitle = QLabel("Manage student records, class rollovers, and issue history.")
         subtitle.setObjectName("pageSubtitle")
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
+        title_col.addWidget(title)
+        title_col.addWidget(subtitle)
+        header_row.addLayout(title_col, 1)
 
-        actions = QHBoxLayout()
-        add_btn = theme.make_button("Add Student", "primary")
-        add_btn.clicked.connect(self._add_student)
-        import_btn = theme.make_button("Import from Excel", "secondary")
-        import_btn.clicked.connect(self._import_excel)
-        export_btn = theme.make_button("Export to Excel", "success")
-        export_btn.clicked.connect(self._export_excel)
-        promote_btn = theme.make_button("Year-End Promotion", "secondary")
+        promote_btn = theme.make_button("Year-End Promotion", "secondary", icon_name="graduation")
         promote_btn.clicked.connect(self._year_end_promotion)
-        actions.addWidget(add_btn)
-        actions.addWidget(import_btn)
-        actions.addWidget(export_btn)
-        actions.addWidget(promote_btn)
-        actions.addStretch()
-        layout.addLayout(actions)
+        import_btn = theme.make_button("Import Excel", "secondary", icon_name="upload")
+        import_btn.clicked.connect(self._import_excel)
+        export_btn = theme.make_button("Export Excel", "secondary", icon_name="download")
+        export_btn.clicked.connect(self._export_excel)
+        add_btn = theme.make_button("Add Student", "primary", icon_name="plus")
+        add_btn.clicked.connect(self._add_student)
+        header_row.addWidget(promote_btn)
+        header_row.addWidget(import_btn)
+        header_row.addWidget(export_btn)
+        header_row.addWidget(add_btn)
+        layout.addLayout(header_row)
 
-        filters = QHBoxLayout()
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText(
-            "Search by student ID, name, class, or division"
+        # Unified card containing filter toolbar + table + footer
+        card = QFrame()
+        card.setObjectName("card")
+        card_v = QVBoxLayout(card)
+        card_v.setContentsMargins(0, 0, 0, 0)
+        card_v.setSpacing(0)
+
+        toolbar = QFrame()
+        toolbar.setObjectName("cardToolbar")
+        toolbar.setStyleSheet(
+            "QFrame#cardToolbar { background: transparent; border: none; border-bottom: 1px solid #F1F5F9; }"
+        )
+        t_row = QHBoxLayout(toolbar)
+        t_row.setContentsMargins(16, 14, 16, 14)
+        t_row.setSpacing(10)
+
+        self.search_input = theme.make_search_input(
+            "Search by student ID, name, class, or division..."
         )
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(80)
         self._search_timer.timeout.connect(self.refresh)
         self.search_input.textChanged.connect(lambda _: self._search_timer.start())
+        t_row.addWidget(self.search_input, 1)
+
         self.status_filter = QComboBox()
-        self.status_filter.addItems(["All Status", "Active", "Inactive"])
+        self.status_filter.addItems(["Status: All", "Status: Active", "Status: Inactive"])
+        self.status_filter.setMinimumWidth(145)
         self.status_filter.currentIndexChanged.connect(self.refresh)
-        filters.addWidget(self.search_input, 3)
-        filters.addWidget(self.status_filter, 1)
-        layout.addLayout(filters)
+        t_row.addWidget(self.status_filter)
+
+        self.showing_label = QLabel("")
+        self.showing_label.setStyleSheet("color: #64748B; font-size: 12px; padding-left: 6px;")
+        t_row.addWidget(self.showing_label)
+        card_v.addWidget(toolbar)
 
         self.model = DictTableModel(
             self.COLUMNS,
@@ -437,44 +487,79 @@ class StudentsPage(QWidget):
                 st.get("status") or "",
                 "",
             ),
+            align_fn=self._align_for_col,
+            font_fn=self._font_for_col,
             sort_key_fn=self._sort_key,
             parent=self,
         )
         self.table = QTableView()
         self.table.setModel(self.model)
+        self.table.setShowGrid(False)
+        self.table.setMouseTracking(True)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(56)
+        self.table.verticalHeader().setDefaultSectionSize(52)
         self.table.setEditTriggers(QTableView.NoEditTriggers)
         self.table.setSelectionBehavior(QTableView.SelectRows)
-        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionMode(QTableView.SingleSelection)
         self.table.setSortingEnabled(True)
+
+        self.table.setItemDelegate(CleanRowDelegate(self.table))
+        self.table.setItemDelegateForColumn(0, StockCodeDelegate(self.table))
         self.badge_delegate = BadgeDelegate(self.table)
         self.table.setItemDelegateForColumn(4, self.badge_delegate)
         self.actions_delegate = ActionButtonsDelegate(
             [
-                ("edit", "Edit", "secondary", 64),
-                ("history", "History", "secondary", 78),
-                ("delete", "Delete", "danger", 80),
+                ("edit", "Edit", "outline", 72, "edit"),
+                ("history", "History", "outline", 86, "history"),
+                ("delete", "", "icon_danger", 36, "trash"),
             ],
             parent=self.table,
+            spacing=8,
+            height=32,
         )
         self.actions_delegate.clicked.connect(self._on_action)
         self.table.setItemDelegateForColumn(5, self.actions_delegate)
+
         header = self.table.horizontalHeader()
-        header.setDefaultAlignment(Qt.AlignCenter)
+        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         header.setSortIndicator(-1, Qt.AscendingOrder)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
-        for col, width in ((0, 150), (2, 120), (3, 100), (4, 130), (5, 280)):
+        for col, width in ((0, 140), (2, 100), (3, 100), (4, 120), (5, 232)):
             header.setSectionResizeMode(col, QHeaderView.Fixed)
             self.table.setColumnWidth(col, width)
-        layout.addWidget(self.table)
+        card_v.addWidget(self.table, 1)
 
+        footer = QFrame()
+        footer.setStyleSheet(
+            "background: #FFFFFF; border: none; border-top: 1px solid #F1F5F9; "
+            "border-bottom-left-radius: 12px; border-bottom-right-radius: 12px;"
+        )
+        f_row = QHBoxLayout(footer)
+        f_row.setContentsMargins(16, 10, 16, 10)
         self.status_label = QLabel("")
         self.status_label.setObjectName("hintLabel")
-        layout.addWidget(self.status_label)
+        f_row.addWidget(self.status_label)
+        f_row.addStretch()
+        card_v.addWidget(footer)
+
+        layout.addWidget(card, 1)
+
+    @staticmethod
+    def _align_for_col(_st: dict, col: int):
+        if col in (2, 3, 4):
+            return Qt.AlignCenter
+        return Qt.AlignLeft | Qt.AlignVCenter
+
+    @staticmethod
+    def _font_for_col(_st: dict, col: int):
+        if col == 1:
+            f = QFont()
+            f.setWeight(QFont.DemiBold)
+            return f
+        return None
 
     def refresh(self):
-        status_map = {"Active": "ACTIVE", "Inactive": "INACTIVE"}
+        status_map = {"Status: Active": "ACTIVE", "Status: Inactive": "INACTIVE"}
         status = status_map.get(self.status_filter.currentText())
         try:
             students = student_service.get_students(
@@ -485,20 +570,21 @@ class StudentsPage(QWidget):
         except ServiceError as exc:
             theme.show_error(self, str(exc))
             return
-        # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
-        # with a model/view if browsing all rows at once is needed.
         has_more = len(students) > config.MAX_TABLE_ROWS
         shown = students[:config.MAX_TABLE_ROWS]
         self._populate(shown)
         if not students:
+            self.showing_label.setText("0 students")
             self.status_label.setText(
                 "No students added yet. Click \"Add Student\" to register a student."
             )
         elif has_more:
+            self.showing_label.setText(f"{len(shown)}+ students")
             self.status_label.setText(
                 f"Showing first {len(shown)}+ student(s). Refine your search."
             )
         else:
+            self.showing_label.setText(f"Showing {len(shown)} students")
             self.status_label.setText(f"{len(shown)} student(s) shown.")
 
     @staticmethod
@@ -590,7 +676,7 @@ class StudentsPage(QWidget):
         run_worker(self.main_window or self, excel_service.import_students, on_ok, on_err, path)
 
     def _export_excel(self):
-        status_map = {"Active": "ACTIVE", "Inactive": "INACTIVE"}
+        status_map = {"Status: Active": "ACTIVE", "Status: Inactive": "INACTIVE"}
         status = status_map.get(self.status_filter.currentText())
         try:
             students = student_service.get_students(

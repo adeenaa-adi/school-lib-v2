@@ -1,25 +1,26 @@
-"""Reports page: pick a report type, filter, view, and export to Excel."""
+"""Reports page: unified filter toolbar, auto-loaded results, and Excel export."""
 
 import logging
 from datetime import datetime
 
-from PySide6.QtCore import QDate, QTimer
+from PySide6.QtCore import QDate, QTimer, Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
+    QStackedWidget,
     QTableView,
     QVBoxLayout,
     QWidget,
 )
 
-from app import config, utils
+from app import config
 from services import ServiceError, excel_service, report_service, student_service
 from ui import theme
-from ui.table_helpers import DictTableModel
+from ui.table_helpers import CleanRowDelegate, DictTableModel
 from ui.workers import run_worker
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,6 @@ REPORT_TYPES = [
     "Returned Books",
     "Pending Returns",
     "Overdue Books",
-
     "Students",
     "Student-wise Issue History",
     "Date-wise Issue Report",
@@ -46,7 +46,6 @@ REPORT_MAP = {
     "Returned Books": report_service.report_returned_books,
     "Pending Returns": report_service.report_pending_returns,
     "Overdue Books": report_service.report_overdue,
-
     "Students": report_service.report_students,
     "Student-wise Issue History": None,
     "Date-wise Issue Report": report_service.report_date_wise_issue,
@@ -83,83 +82,103 @@ class ReportsPage(QWidget):
     def _build_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(14)
+        layout.setSpacing(16)
 
+        # Header row
+        header_row = QHBoxLayout()
+        header_row.setSpacing(10)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
         title = QLabel("Reports")
         title.setObjectName("pageTitle")
         subtitle = QLabel("View library reports and export them to Excel.")
         subtitle.setObjectName("pageSubtitle")
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
+        title_col.addWidget(title)
+        title_col.addWidget(subtitle)
+        header_row.addLayout(title_col, 1)
 
-        row1 = QHBoxLayout()
-        row1.addWidget(QLabel("Report Type:"))
+        self.export_btn = theme.make_button(
+            "Export Excel", "secondary", icon_name="download"
+        )
+        self.export_btn.setEnabled(False)
+        self.export_btn.clicked.connect(self._export)
+        header_row.addWidget(self.export_btn)
+
+        generate_btn = theme.make_button("Generate Report", "primary", icon_name="reports")
+        generate_btn.clicked.connect(self._generate)
+        header_row.addWidget(generate_btn)
+        layout.addLayout(header_row)
+
+        # Unified white card
+        card = QFrame()
+        card.setObjectName("card")
+        card_v = QVBoxLayout(card)
+        card_v.setContentsMargins(0, 0, 0, 0)
+        card_v.setSpacing(0)
+
+        # Filter toolbar
+        toolbar = QFrame()
+        toolbar.setObjectName("cardToolbar")
+        toolbar.setStyleSheet(
+            "QFrame#cardToolbar { background: transparent; border: none; border-bottom: 1px solid #F1F5F9; }"
+        )
+        t_row = QHBoxLayout(toolbar)
+        t_row.setContentsMargins(16, 14, 16, 14)
+        t_row.setSpacing(10)
+
+        type_lbl = QLabel("Report Type")
+        type_lbl.setObjectName("fieldLabel")
+        t_row.addWidget(type_lbl)
+
         self.type_combo = QComboBox()
+        self.type_combo.setMinimumWidth(220)
         for r in REPORT_TYPES:
             self.type_combo.addItem(r)
         self.type_combo.currentIndexChanged.connect(self._on_type_changed)
-        row1.addWidget(self.type_combo, 1)
+        t_row.addWidget(self.type_combo)
 
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search...")
-        row1.addWidget(self.search_input, 2)
-        layout.addLayout(row1)
+        self.search_input = theme.make_search_input("Filter report records...")
+        t_row.addWidget(self.search_input, 1)
 
-        row2 = QHBoxLayout()
         self.date_from_label = QLabel("From:")
+        self.date_from_label.setObjectName("fieldLabel")
         self.date_from = QDateEdit()
         self.date_from.setCalendarPopup(True)
+        self.date_from.setDisplayFormat("yyyy-MM-dd")
         self.date_from.setDate(QDate(2000, 1, 1))
         self.date_to_label = QLabel("To:")
+        self.date_to_label.setObjectName("fieldLabel")
         self.date_to = QDateEdit()
         self.date_to.setCalendarPopup(True)
+        self.date_to.setDisplayFormat("yyyy-MM-dd")
         self.date_to.setDate(QDate.currentDate())
 
-        row2.addWidget(self.date_from_label)
-        row2.addWidget(self.date_from)
-        row2.addWidget(self.date_to_label)
-        row2.addWidget(self.date_to)
+        t_row.addWidget(self.date_from_label)
+        t_row.addWidget(self.date_from)
+        t_row.addWidget(self.date_to_label)
+        t_row.addWidget(self.date_to)
+        card_v.addWidget(toolbar)
 
-        generate_btn = theme.make_button("Generate Report", "primary")
-        generate_btn.clicked.connect(self._generate)
-        self.export_btn = theme.make_button("Export to Excel", "success")
-        self.export_btn.setEnabled(False)
-        self.export_btn.clicked.connect(self._export)
-
-        row2.addStretch()
-        row2.addWidget(generate_btn)
-        row2.addWidget(self.export_btn)
-        layout.addLayout(row2)
-
-        self.report_model = DictTableModel(
-            [],
-            row_fn=lambda row: list(row.values()),
-            align_center=False,
-            parent=self,
+        # Conditional student selector
+        self.student_selector = QFrame()
+        self.student_selector.setStyleSheet(
+            "background: #F8FAFC; border: none; border-bottom: 1px solid #E5E7EB;"
         )
-        self.table = QTableView()
-        self.table.setModel(self.report_model)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QTableView.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableView.SelectRows)
-        self.table.setAlternatingRowColors(True)
-        layout.addWidget(self.table, 1)
-
-        self.student_selector = QWidget()
         sel_layout = QVBoxLayout(self.student_selector)
-        sel_layout.setContentsMargins(0, 0, 0, 0)
-        sel_layout.setSpacing(6)
+        sel_layout.setContentsMargins(16, 12, 16, 12)
+        sel_layout.setSpacing(8)
         sel_header = QLabel("Select a student to view their issue history:")
         sel_header.setObjectName("fieldLabel")
         sel_layout.addWidget(sel_header)
-        self.student_search_input = QLineEdit()
-        self.student_search_input.setPlaceholderText("Search by student ID, name, or class")
+        self.student_search_input = theme.make_search_input(
+            "Search by student ID, name, or class..."
+        )
         self.student_search_input.textChanged.connect(
             lambda _: self._student_search_timer.start()
         )
         sel_layout.addWidget(self.student_search_input)
         self.student_model = DictTableModel(
-            ["Student ID", "Name", "Class"],
+            ["STUDENT ID", "NAME", "CLASS"],
             row_fn=lambda st: (
                 st.get("student_code") or "",
                 st.get("name") or "",
@@ -168,23 +187,76 @@ class ReportsPage(QWidget):
             align_center=False,
             parent=self,
         )
+        st_wrap = QFrame()
+        st_wrap.setStyleSheet(
+            "background: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 8px;"
+        )
+        st_v = QVBoxLayout(st_wrap)
+        st_v.setContentsMargins(1, 1, 1, 1)
         self.student_table = QTableView()
         self.student_table.setModel(self.student_model)
+        self.student_table.setShowGrid(False)
         self.student_table.verticalHeader().setVisible(False)
+        self.student_table.verticalHeader().setDefaultSectionSize(38)
         self.student_table.setEditTriggers(QTableView.NoEditTriggers)
         self.student_table.setSelectionBehavior(QTableView.SelectRows)
         self.student_table.setSelectionMode(QTableView.SingleSelection)
+        self.student_table.setItemDelegate(
+            CleanRowDelegate(self.student_table, show_left_accent=True)
+        )
         self.student_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.student_table.setMaximumHeight(180)
-        self.student_table.selectionModel().selectionChanged.connect(self._on_student_selected)
-        sel_layout.addWidget(self.student_table)
+        self.student_table.setMaximumHeight(160)
+        self.student_table.selectionModel().selectionChanged.connect(
+            self._on_student_selected
+        )
+        st_v.addWidget(self.student_table)
+        sel_layout.addWidget(st_wrap)
         self.student_selector.setVisible(False)
-        layout.addWidget(self.student_selector)
+        card_v.addWidget(self.student_selector)
 
+        # Stacked table / empty state
+        self.result_stack = QStackedWidget()
+        self.report_model = DictTableModel(
+            [],
+            row_fn=lambda row: list(row.values()),
+            align_center=False,
+            parent=self,
+        )
+        self.table = QTableView()
+        self.table.setModel(self.report_model)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(42)
+        self.table.setEditTriggers(QTableView.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectRows)
+        self.table.setItemDelegate(CleanRowDelegate(self.table))
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+
+        self.result_stack.addWidget(self.table)
+        self.empty_state = theme.EmptyStateWidget(
+            "reports",
+            "No report data yet",
+            "Choose a report type and click Generate Report to view records.",
+            icon_bg="#EFF6FF",
+            icon_fg="#2563EB",
+        )
+        self.result_stack.addWidget(self.empty_state)
+        card_v.addWidget(self.result_stack, 1)
+
+        footer = QFrame()
+        footer.setStyleSheet(
+            "background: #FFFFFF; border: none; border-top: 1px solid #F1F5F9; "
+            "border-bottom-left-radius: 12px; border-bottom-right-radius: 12px;"
+        )
+        f_row = QHBoxLayout(footer)
+        f_row.setContentsMargins(16, 10, 16, 10)
         self.status_label = QLabel("")
         self.status_label.setObjectName("hintLabel")
-        layout.addWidget(self.status_label)
+        f_row.addWidget(self.status_label)
+        f_row.addStretch()
+        card_v.addWidget(footer)
 
+        layout.addWidget(card, 1)
         self._on_type_changed()
 
     def _current_type(self):
@@ -220,11 +292,11 @@ class ReportsPage(QWidget):
             self._search_students()
 
     def refresh(self):
-        """Keep a visible report in sync after data changes."""
+        """Auto-load default report on first visit and keep visible report synced."""
         self._sync_today()
         if self._current_type() == STUDENT_HISTORY_TYPE:
             self._search_students()
-        elif self._columns:
+        else:
             self._generate()
 
     def _generate(self):
@@ -276,8 +348,6 @@ class ReportsPage(QWidget):
         except ServiceError as exc:
             theme.show_error(self, str(exc))
             return
-        # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
-        # with a model/view if browsing all rows at once is needed.
         self._student_rows = students[:config.MAX_TABLE_ROWS]
         self.student_model.set_rows(self._student_rows)
         self._clear_main_table()
@@ -319,19 +389,19 @@ class ReportsPage(QWidget):
         self.report_model.set_rows([])
         self._columns = []
         self._rows = []
+        self.result_stack.setCurrentIndex(1)
 
     def _render(self, columns, rows):
-        # shortcut: cap rendered rows at MAX_TABLE_ROWS to stay responsive;
-        # export still uses the full self._rows list.
         shown = rows[:config.MAX_TABLE_ROWS]
-        self.report_model.set_headers(columns)
+        self.report_model.set_headers([c.upper() for c in columns])
         self.report_model.set_rows(shown)
+        header = self.table.horizontalHeader()
         for col in range(len(columns)):
-            self.table.setColumnWidth(col, 150)
+            header.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.table.setColumnWidth(col, 145)
         if columns:
-            self.table.horizontalHeader().setSectionResizeMode(
-                len(columns) - 1, QHeaderView.Stretch
-            )
+            header.setSectionResizeMode(len(columns) - 1, QHeaderView.Stretch)
+        self.result_stack.setCurrentIndex(0 if shown else 1)
         return len(shown), len(rows)
 
     def _export(self):
@@ -351,7 +421,14 @@ class ReportsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self.main_window or self, excel_service.export_rows, on_ok, on_err,
-                   cols, rows, filename,
-                   sheet_title=report_type[:31],
-                   report_title=f"{report_type} Report")
+        run_worker(
+            self.main_window or self,
+            excel_service.export_rows,
+            on_ok,
+            on_err,
+            cols,
+            rows,
+            filename,
+            sheet_title=report_type[:31],
+            report_title=f"{report_type} Report",
+        )

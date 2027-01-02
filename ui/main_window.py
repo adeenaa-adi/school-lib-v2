@@ -1,8 +1,8 @@
-"""Main application window: sidebar navigation, page stack, and top bar."""
+"""Main application window: grouped dark sidebar navigation and page stack."""
 
 import logging
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from app import config, database, utils
 from services import backup_service, excel_service
+from ui import icons
 from ui.assistant_drawer import AssistantDrawer
 from ui.books_page import BooksPage
 from ui.dashboard import DashboardPage
@@ -26,23 +27,32 @@ from ui.reports_page import ReportsPage
 from ui.return_book_page import ReturnBookPage
 from ui.settings_page import SettingsPage
 from ui.students_page import StudentsPage
-from ui.theme import LogoLabel
 from ui.workers import wait_for_workers
 
-SIDEBAR_BG = "#071C43"
-NAV_ACTIVE_BG = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #246BFD, stop:1 #1556D8)"
+SIDEBAR_BG = config.COLORS["sidebar_bg"]
 
-# ---------------------------------------------------------------------------
-# Sidebar entries
-# ---------------------------------------------------------------------------
+# Grouped navigation entries: (section_title, [(index, label, icon_name), ...])
+NAV_GROUPS = [
+    ("OVERVIEW", [(0, "Dashboard", "dashboard")]),
+    ("CATALOG", [
+        (1, "Books Management", "books"),
+        (2, "Student Management", "students"),
+    ]),
+    ("CIRCULATION", [
+        (3, "Issue Book", "issue"),
+        (4, "Return Book", "return"),
+    ]),
+    ("SYSTEM", [
+        (5, "Reports", "reports"),
+        (6, "Settings", "settings"),
+    ]),
+]
+
+# Flat list preserved for any external reference.
 NAV_ITEMS = [
-    ("Dashboard", "dashboard"),
-    ("Books Management", "books"),
-    ("Student Management", "students"),
-    ("Issue Book", "issue"),
-    ("Return Book", "return"),
-    ("Reports", "reports"),
-    ("Settings", "settings"),
+    (label, icon_name)
+    for _, items in NAV_GROUPS
+    for _, label, icon_name in items
 ]
 
 
@@ -52,142 +62,187 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{config.APP_NAME}  v{config.APP_VERSION}")
-        self.resize(1200, 760)
-        self.setMinimumSize(1100, 700)
+        self.resize(1340, 820)
+        self.setMinimumSize(1120, 700)
+
+        self._nav_icons: dict[int, str] = {}
 
         central = QWidget()
         self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
-
-        root.addWidget(self._build_top_bar())
-
-        body = QHBoxLayout()
+        body = QHBoxLayout(central)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
+
         body.addWidget(self._build_sidebar())
         body.addWidget(self._build_content(), 1)
+
         self.assistant_drawer = AssistantDrawer(self)
         self.assistant_drawer.setVisible(False)
-        self.assistant_drawer.closed.connect(lambda: self.assistant_btn.setChecked(False))
+        self.assistant_drawer.closed.connect(
+            lambda: self.assistant_btn.setChecked(False)
+        )
         body.addWidget(self.assistant_drawer)
-        body_widget = QWidget()
-        body_widget.setLayout(body)
-        root.addWidget(body_widget, 1)
 
         self.assistant_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
         self.assistant_shortcut.activated.connect(self.toggle_assistant)
 
-        self._select_page(0)
-
-    # -- Top bar ------------------------------------------------------------
-    def _build_top_bar(self) -> QWidget:
-        bar = QFrame()
-        bar.setObjectName("topBar")
-        bar.setFixedHeight(56)
-        bar.setStyleSheet("background: #FFFFFF; border-bottom: 1px solid #E3EAF5;")
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(24, 0, 24, 0)
-
-        title = QLabel(config.APP_NAME)
-        title.setStyleSheet("font-size: 16px; font-weight: 700; color: #111827; background: transparent;")
-        layout.addWidget(title)
-
-        layout.addStretch()
-
-        self.assistant_btn = QPushButton("Assistant  Ctrl+K")
-        self.assistant_btn.setCheckable(True)
-        self.assistant_btn.setCursor(Qt.PointingHandCursor)
-        self.assistant_btn.setStyleSheet(
-            """
-            QPushButton {
-                background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE;
-                border-radius: 14px; padding: 5px 12px; font-size: 12px; font-weight: 600;
-            }
-            QPushButton:hover {
-                background: #DBEAFE;
-            }
-            QPushButton:checked {
-                background: #2563EB; color: #FFFFFF; border-color: #2563EB;
-            }
-            """
-        )
-        self.assistant_btn.clicked.connect(lambda checked: self.toggle_assistant(checked))
-        layout.addWidget(self.assistant_btn)
-        layout.addSpacing(10)
-
-        logo_small = LogoLabel(32)
-        layout.addWidget(logo_small)
-
-        self.top_right = QLabel()
-        self.top_right.setObjectName("topBarRight")
-        layout.addWidget(self.top_right)
         self._refresh_top_bar()
-
-        return bar
+        self._select_page(0)
 
     # -- Sidebar ------------------------------------------------------------
     def _build_sidebar(self) -> QWidget:
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(240)
-        sidebar.setStyleSheet(f"background: {SIDEBAR_BG};")
+        sidebar.setFixedWidth(236)
+        sidebar.setStyleSheet(f"QFrame#sidebar {{ background: {SIDEBAR_BG}; border: none; }}")
 
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        logo = LogoLabel(56)
-        layout.addWidget(logo, alignment=Qt.AlignCenter)
+        # Brand block
+        brand_wrap = QWidget()
+        brand_wrap.setStyleSheet("background: transparent;")
+        brand_row = QHBoxLayout(brand_wrap)
+        brand_row.setContentsMargins(18, 20, 16, 16)
+        brand_row.setSpacing(12)
 
-        library_name = utils.get_setting("library_name", "School Library").strip()
+        emblem = icons.icon_badge(
+            "brand_book", fg="#FFFFFF", bg="#2563EB",
+            box_size=38, icon_size=20, radius=10,
+        )
+        brand_row.addWidget(emblem)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(1)
+        library_name = self._safe_setting("library_name", "School Library")
         self.brand = QLabel(library_name or "School Library")
-        self.brand.setStyleSheet("color: #FFFFFF; font-size: 18px; font-weight: 700; padding: 8px 18px 0;")
-        self.brand.setAlignment(Qt.AlignCenter)
-        layout.addWidget(self.brand)
+        self.brand.setStyleSheet(
+            "color: #FFFFFF; font-size: 15px; font-weight: 700; background: transparent;"
+        )
+        text_col.addWidget(self.brand)
 
-        sub = QLabel("Management System")
-        sub.setStyleSheet("color: #9CA3AF; font-size: 12px; padding: 2px 18px 12px;")
-        sub.setAlignment(Qt.AlignCenter)
-        layout.addWidget(sub)
+        school_name = self._safe_setting("school_name", "ABC Public School")
+        self.school_sub = QLabel(school_name or "ABC Public School")
+        self.school_sub.setStyleSheet(
+            "color: #94A3B8; font-size: 11px; background: transparent;"
+        )
+        text_col.addWidget(self.school_sub)
+        brand_row.addLayout(text_col, 1)
+        layout.addWidget(brand_wrap)
 
-        divider = QFrame()
-        divider.setFrameShape(QFrame.HLine)
-        divider.setStyleSheet("background: #1E3A6F; max-height: 1px; margin: 4px 18px;")
-        layout.addWidget(divider)
+        divider_top = QFrame()
+        divider_top.setFrameShape(QFrame.HLine)
+        divider_top.setStyleSheet("background: #1E293B; max-height: 1px; margin: 0 16px 4px 16px; border: none;")
+        layout.addWidget(divider_top)
 
+        # Grouped nav buttons
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
-        for index, (label, _) in enumerate(NAV_ITEMS):
-            button = QPushButton(f"  {label}")
-            button.setObjectName("navButton")
-            button.setCheckable(True)
-            button.setCursor(Qt.PointingHandCursor)
-            button.setStyleSheet(
-                f"""
-                QPushButton#navButton {{
-                    color: #B0BEC5; background: transparent; border: none;
-                    text-align: left; padding: 11px 18px; font-size: 13px;
-                    margin: 2px 10px; border-radius: 8px;
-                }}
-                QPushButton#navButton:hover {{
-                    background: #0F2D5E; color: #FFFFFF;
-                }}
-                QPushButton#navButton:checked {{
-                    background: {NAV_ACTIVE_BG}; color: #FFFFFF; font-weight: 600;
-                }}
-                """
+        for section_title, items in NAV_GROUPS:
+            sec_lbl = QLabel(section_title)
+            sec_lbl.setObjectName("sidebarSectionLabel")
+            sec_lbl.setStyleSheet(
+                "color: #64748B; font-size: 10px; font-weight: 700; "
+                "letter-spacing: 0.8px; padding: 14px 20px 5px 20px; background: transparent;"
             )
-            button.clicked.connect(lambda _=False, i=index: self._select_page(i))
-            self.nav_group.addButton(button, index)
-            layout.addWidget(button)
+            layout.addWidget(sec_lbl)
+
+            for index, label, icon_name in items:
+                self._nav_icons[index] = icon_name
+                btn = QPushButton(f"  {label}")
+                btn.setObjectName("navButton")
+                btn.setCheckable(True)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setIcon(icons.svg_icon(icon_name, "#94A3B8", 17))
+                btn.setIconSize(QSize(17, 17))
+                btn.setStyleSheet(
+                    """
+                    QPushButton#navButton {
+                        color: #CBD5E1;
+                        background: transparent;
+                        border: none;
+                        border-left: 3px solid transparent;
+                        text-align: left;
+                        padding: 9px 14px 9px 12px;
+                        font-size: 13px;
+                        font-weight: 500;
+                        margin: 1px 12px;
+                        border-radius: 7px;
+                    }
+                    QPushButton#navButton:hover {
+                        background: #1E293B;
+                        color: #FFFFFF;
+                    }
+                    QPushButton#navButton:checked {
+                        background: #1E3A5F;
+                        border-left: 3px solid #3B82F6;
+                        color: #FFFFFF;
+                        font-weight: 600;
+                    }
+                    """
+                )
+                btn.clicked.connect(lambda _=False, i=index: self._select_page(i))
+                self.nav_group.addButton(btn, index)
+                layout.addWidget(btn)
 
         layout.addStretch()
 
-        version = QLabel(f"Version {config.APP_VERSION}")
-        version.setStyleSheet("color: #6B7280; font-size: 11px; padding: 12px 18px;")
-        layout.addWidget(version)
+        # Bottom Assistant shortcut button + status footer
+        divider_bot = QFrame()
+        divider_bot.setFrameShape(QFrame.HLine)
+        divider_bot.setStyleSheet("background: #1E293B; max-height: 1px; margin: 8px 16px; border: none;")
+        layout.addWidget(divider_bot)
+
+        self.assistant_btn = QPushButton("  Assistant   Ctrl+K")
+        self.assistant_btn.setCheckable(True)
+        self.assistant_btn.setCursor(Qt.PointingHandCursor)
+        self.assistant_btn.setIcon(icons.svg_icon("sparkles", "#93C5FD", 15))
+        self.assistant_btn.setIconSize(QSize(15, 15))
+        self.assistant_btn.setStyleSheet(
+            """
+            QPushButton {
+                background: #1E293B;
+                color: #BFDBFE;
+                border: 1px solid #334155;
+                border-radius: 8px;
+                padding: 8px 12px;
+                margin: 4px 12px 8px 12px;
+                font-size: 12px;
+                font-weight: 600;
+                text-align: left;
+            }
+            QPushButton:hover {
+                background: #273449;
+                color: #FFFFFF;
+                border-color: #475569;
+            }
+            QPushButton:checked {
+                background: #2563EB;
+                color: #FFFFFF;
+                border-color: #3B82F6;
+            }
+            """
+        )
+        self.assistant_btn.clicked.connect(lambda checked: self.toggle_assistant(checked))
+        layout.addWidget(self.assistant_btn)
+
+        footer = QWidget()
+        footer.setStyleSheet("background: transparent;")
+        f_row = QHBoxLayout(footer)
+        f_row.setContentsMargins(18, 4, 16, 16)
+        f_row.setSpacing(7)
+
+        dot = QLabel()
+        dot.setFixedSize(7, 7)
+        dot.setStyleSheet("background: #22C55E; border-radius: 3px;")
+        f_row.addWidget(dot)
+
+        version = QLabel(f"v{config.APP_VERSION} · Local DB Ready")
+        version.setStyleSheet("color: #64748B; font-size: 11px; background: transparent;")
+        f_row.addWidget(version)
+        f_row.addStretch()
+        layout.addWidget(footer)
 
         return sidebar
 
@@ -260,12 +315,20 @@ class MainWindow(QMainWindow):
     def settings(self):
         return self._ensure_page(6)
 
+    def _update_nav_icons(self, active_index: int):
+        for idx, icon_name in self._nav_icons.items():
+            btn = self.nav_group.button(idx)
+            if btn is not None:
+                color = "#60A5FA" if idx == active_index else "#94A3B8"
+                btn.setIcon(icons.svg_icon(icon_name, color, 17))
+
     def _select_page(self, index: int):
         page = self._ensure_page(index)
         self.stack.setCurrentIndex(index)
         button = self.nav_group.button(index)
         if button:
             button.setChecked(True)
+        self._update_nav_icons(index)
         if hasattr(page, "refresh"):
             page.refresh()
 
@@ -297,10 +360,7 @@ class MainWindow(QMainWindow):
     def reload_after_restore(self):
         backup_service.set_backup_folder(None)
         excel_service.set_export_folder(None)
-        try:
-            library_name = utils.get_setting("library_name", "School Library").strip()
-        except database.DatabaseError:
-            library_name = ""
+        library_name = self._safe_setting("library_name", "School Library")
         self.brand.setText(library_name or "School Library")
         due_days = utils.get_int_setting("default_due_days", 7, 1, 365)
         issue_page = self._pages[3]
@@ -311,25 +371,31 @@ class MainWindow(QMainWindow):
             self.assistant_drawer.clear_chat()
         self._select_page(0)
 
-    def _refresh_top_bar(self):
+    def _safe_setting(self, key: str, default: str) -> str:
         try:
-            school = (utils.get_setting("school_name", "DVNS") or "").strip() or "DVNS"
-            library = (utils.get_setting("library_name", "School Library") or "").strip() or "School Library"
+            return (utils.get_setting(key, default) or "").strip() or default
         except database.DatabaseError:
-            school, library = "DVNS", "School Library"
-        today = utils.format_display_date(utils.today_str())
-        self.top_right.setText(
-            f'{school} · {library}    {today}'
-        )
+            return default
+
+    def _refresh_top_bar(self):
+        """Sync school/library branding and date chips across visible pages."""
+        self.school_sub.setText(self._safe_setting("school_name", "ABC Public School"))
+        self.brand.setText(self._safe_setting("library_name", "School Library"))
+        for page in self._pages:
+            if page is not None and hasattr(page, "refresh_header_meta"):
+                page.refresh_header_meta()
 
     def apply_updated_settings(self, settings: dict):
         library_name = (settings.get("library_name") or "").strip()
+        school_name = (settings.get("school_name") or "").strip()
         try:
             due_days = max(1, min(365, int(str(settings.get("default_due_days", 7)).strip())))
         except (ValueError, TypeError):
             due_days = 7
 
         self.brand.setText(library_name or "School Library")
+        if school_name:
+            self.school_sub.setText(school_name)
 
         issue_page = self._pages[3]
         if issue_page is not None and hasattr(issue_page, "set_default_due_days"):

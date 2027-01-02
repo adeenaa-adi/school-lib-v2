@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QDoubleSpinBox,
@@ -25,11 +25,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import COLORS
 from app import database
+from app.config import COLORS
 from services import ServiceError, assistant_service, excel_service, local_llm_service
 from services.assistant_service import ActionChoice, AssistantResponse, PendingAction
-from ui import theme
+from ui import icons, theme
 from ui.workers import Worker, run_worker
 
 _QUICK_PROMPTS = [
@@ -40,6 +40,20 @@ _QUICK_PROMPTS = [
     ("Overdue Notice", "draft overdue notice"),
     ("Add Book", "add book"),
 ]
+
+_WELCOME_EXAMPLES = [
+    "overdue books class 10",
+    "issue Mathematics to STU001",
+    "return STU001 book",
+    "add book",
+]
+
+_ACTION_ICON_MAP = {
+    "issue": ("issue", "#2563EB", "#DBEAFE"),
+    "return": ("return", "#16A34A", "#DCFCE7"),
+    "add_book": ("books", "#4F46E5", "#E0E7FF"),
+    "add_student": ("students", "#0F172A", "#E2E8F0"),
+}
 
 
 class _ConfirmationCard(QFrame):
@@ -52,26 +66,58 @@ class _ConfirmationCard(QFrame):
         self.field_widgets: dict[str, QWidget] = {}
         self.setObjectName("assistantConfirmCard")
         self.setStyleSheet(
-            f"""
-            QFrame#assistantConfirmCard {{
-                background: #F8FAFC;
-                border: 1px solid {COLORS['border']};
-                border-left: 3px solid {COLORS['primary']};
-                border-radius: 8px;
-            }}
+            """
+            QFrame#assistantConfirmCard {
+                background: #FFFFFF;
+                border: 1px solid #BFDBFE;
+                border-radius: 10px;
+            }
             """
         )
         self._build_ui()
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Tinted banner strip
+        banner = QFrame()
+        banner.setObjectName("confirmBanner")
+        banner.setStyleSheet(
+            """
+            QFrame#confirmBanner {
+                background: #EFF6FF;
+                border: none;
+                border-bottom: 1px solid #DBEAFE;
+                border-top-left-radius: 9px;
+                border-top-right-radius: 9px;
+            }
+            """
+        )
+        b_row = QHBoxLayout(banner)
+        b_row.setContentsMargins(10, 8, 10, 8)
+        b_row.setSpacing(8)
+
+        ic_name, ic_fg, ic_bg = _ACTION_ICON_MAP.get(
+            self.action.kind, ("sparkles", "#2563EB", "#DBEAFE")
+        )
+        b_row.addWidget(
+            icons.icon_badge(ic_name, fg=ic_fg, bg=ic_bg, box_size=24, icon_size=13, radius=6)
+        )
 
         title = QLabel(self.action.summary)
         title.setWordWrap(True)
-        title.setStyleSheet("font-weight: 700; font-size: 12px; color: #111827;")
-        layout.addWidget(title)
+        title.setStyleSheet(
+            "font-weight: 700; font-size: 12px; color: #0F172A; background: transparent; border: none;"
+        )
+        b_row.addWidget(title, 1)
+        root.addWidget(banner)
+
+        # Body form + status + buttons
+        body = QVBoxLayout()
+        body.setContentsMargins(10, 10, 10, 10)
+        body.setSpacing(8)
 
         form = QFormLayout()
         form.setSpacing(6)
@@ -101,7 +147,8 @@ class _ConfirmationCard(QFrame):
             qty = QSpinBox()
             qty.setRange(0, 1000000)
             qty.setValue(max(0, int(f.get("total_quantity", 1))))
-            form.addRow("Qty *", qty)
+            qty.setStyleSheet("padding: 4px 8px; font-size: 12px; min-height: 20px; border-radius: 7px;")
+            form.addRow(self._label_widget("Qty *"), qty)
             self.field_widgets["total_quantity"] = qty
             price = QDoubleSpinBox()
             price.setRange(0.0, 999999.99)
@@ -111,7 +158,8 @@ class _ConfirmationCard(QFrame):
                 price.setValue(max(0.0, float(f.get("price", 0.0))))
             except (ValueError, TypeError):
                 price.setValue(0.0)
-            form.addRow("Price", price)
+            price.setStyleSheet("padding: 4px 8px; font-size: 12px; min-height: 20px; border-radius: 7px;")
+            form.addRow(self._label_widget("Price"), price)
             self.field_widgets["price"] = price
             self._add_line_row(form, "stock_no", "Stock No", str(f.get("stock_no", "")), "Optional")
         elif self.action.kind == "add_student":
@@ -120,32 +168,43 @@ class _ConfirmationCard(QFrame):
             self._add_line_row(form, "class_name", "Class", str(f.get("class_name", "")), "e.g. 10")
             self._add_line_row(form, "division", "Division", str(f.get("division", "")), "e.g. A")
 
-        layout.addLayout(form)
+        body.addLayout(form)
 
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet("font-size: 11px; color: #6B7280;")
+        self.status_label.setStyleSheet(
+            "background: #F1F5F9; color: #64748B; border-radius: 6px; "
+            "padding: 6px 8px; font-size: 11px; font-weight: 600;"
+        )
         self.status_label.setVisible(False)
-        layout.addWidget(self.status_label)
+        body.addWidget(self.status_label)
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+        btn_row.setSpacing(6)
         btn_row.addStretch()
         self.cancel_btn = theme.make_button("Cancel", "secondary")
-        self.cancel_btn.setStyleSheet("padding: 5px 12px; font-size: 12px;")
+        self.cancel_btn.setStyleSheet("padding: 5px 12px; font-size: 12px; min-height: 18px;")
         self.cancel_btn.clicked.connect(self._handle_cancel)
-        self.confirm_btn = theme.make_button("Confirm", "primary")
-        self.confirm_btn.setStyleSheet("padding: 5px 12px; font-size: 12px;")
+        self.confirm_btn = theme.make_button("Confirm", "primary", icon_name="check", icon_size=13)
+        self.confirm_btn.setStyleSheet("padding: 5px 12px; font-size: 12px; min-height: 18px;")
         self.confirm_btn.clicked.connect(self._handle_confirm)
         btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.confirm_btn)
-        layout.addLayout(btn_row)
+        body.addLayout(btn_row)
+
+        root.addLayout(body)
+
+    @staticmethod
+    def _label_widget(text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setStyleSheet("color: #475569; font-size: 11.5px; font-weight: 600; background: transparent;")
+        return lbl
 
     def _add_readonly_row(self, form: QFormLayout, label: str, value: str):
         val = QLabel(value or "-")
         val.setWordWrap(True)
-        val.setStyleSheet("color: #374151; font-size: 12px;")
-        form.addRow(label, val)
+        val.setStyleSheet("color: #0F172A; font-size: 12px; font-weight: 500; background: transparent;")
+        form.addRow(self._label_widget(label), val)
 
     def _add_line_row(
         self,
@@ -158,8 +217,10 @@ class _ConfirmationCard(QFrame):
         edit = QLineEdit(value)
         if placeholder:
             edit.setPlaceholderText(placeholder)
-        edit.setStyleSheet("padding: 4px 8px; font-size: 12px; min-height: 18px;")
-        form.addRow(label, edit)
+        edit.setStyleSheet(
+            "padding: 4px 8px; font-size: 12px; min-height: 20px; border-radius: 7px;"
+        )
+        form.addRow(self._label_widget(label), edit)
         self.field_widgets[key] = edit
 
     def collect_action(self) -> PendingAction:
@@ -186,7 +247,10 @@ class _ConfirmationCard(QFrame):
     def _handle_cancel(self):
         self._set_disabled_state()
         self.status_label.setText("Cancelled — no changes made.")
-        self.status_label.setStyleSheet("font-size: 11px; color: #6B7280;")
+        self.status_label.setStyleSheet(
+            "background: #F1F5F9; color: #64748B; border-radius: 6px; "
+            "padding: 6px 8px; font-size: 11px; font-weight: 600;"
+        )
         self.status_label.setVisible(True)
 
     def _handle_confirm(self):
@@ -195,15 +259,21 @@ class _ConfirmationCard(QFrame):
         self.status_label.setText(result.reply)
         self.status_label.setVisible(True)
         if result.ok:
-            self.status_label.setStyleSheet("font-size: 11px; color: #166534; font-weight: 600;")
+            self.status_label.setStyleSheet(
+                "background: #DCFCE7; color: #15803D; border-radius: 6px; "
+                "padding: 6px 8px; font-size: 11px; font-weight: 600;"
+            )
             self._set_disabled_state()
         else:
             # Keep card editable so the librarian can fix and retry.
-            self.status_label.setStyleSheet("font-size: 11px; color: #DC2626; font-weight: 600;")
+            self.status_label.setStyleSheet(
+                "background: #FEE2E2; color: #B91C1C; border-radius: 6px; "
+                "padding: 6px 8px; font-size: 11px; font-weight: 600;"
+            )
 
 
 class AssistantDrawer(QFrame):
-    """Docked 360px right-side panel for the offline Smart Librarian Assistant."""
+    """Docked 360px right-side panel for the Smart Librarian Assistant."""
 
     closed = Signal()
 
@@ -235,54 +305,88 @@ class AssistantDrawer(QFrame):
 
         # Header
         header = QFrame()
+        header.setObjectName("assistantHeader")
         header.setStyleSheet(
-            f"background: #F8FAFC; border-bottom: 1px solid {COLORS['border']};"
+            "QFrame#assistantHeader { background: #FFFFFF; border: none; border-bottom: 1px solid #F1F5F9; }"
         )
         h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(12, 10, 10, 10)
-        h_layout.setSpacing(6)
+        h_layout.setContentsMargins(14, 13, 12, 12)
+        h_layout.setSpacing(10)
 
-        title = QLabel("Library Assistant")
-        title.setStyleSheet("font-size: 14px; font-weight: 700; color: #111827;")
-        h_layout.addWidget(title)
-
-        self.mode_badge = QLabel("Offline · NLU")
-        self.mode_badge.setStyleSheet(
-            "background: #DCFCE7; color: #166534; border-radius: 9px; "
-            "padding: 2px 7px; font-size: 10px; font-weight: 700;"
+        h_layout.addWidget(
+            icons.icon_badge("sparkles", fg="#2563EB", bg="#EFF6FF", box_size=32, icon_size=16, radius=9)
         )
-        h_layout.addWidget(self.mode_badge)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title = QLabel("Library Assistant")
+        title.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A; background: transparent;")
+        title_col.addWidget(title)
+
+        badge_row = QHBoxLayout()
+        badge_row.setContentsMargins(0, 0, 0, 0)
+        self.mode_badge = QLabel("● Offline · NLU")
+        self.mode_badge.setStyleSheet(
+            "background: #DCFCE7; color: #15803D; border-radius: 8px; "
+            "padding: 1px 7px; font-size: 10px; font-weight: 700;"
+        )
+        badge_row.addWidget(self.mode_badge)
+        badge_row.addStretch()
+        title_col.addLayout(badge_row)
         self.refresh_mode_badge()
-        h_layout.addStretch()
+        h_layout.addLayout(title_col, 1)
 
         clear_btn = QPushButton("Clear")
         clear_btn.setCursor(Qt.PointingHandCursor)
         clear_btn.setStyleSheet(
-            "background: transparent; color: #6B7280; border: none; "
-            "padding: 4px 6px; font-size: 11px; font-weight: 600;"
+            """
+            QPushButton {
+                background: transparent; color: #64748B; border: none;
+                border-radius: 6px; padding: 4px 8px; font-size: 11px; font-weight: 600;
+                min-height: 18px;
+            }
+            QPushButton:hover { background: #F1F5F9; color: #0F172A; }
+            """
         )
         clear_btn.clicked.connect(self.clear_chat)
         h_layout.addWidget(clear_btn)
 
-        close_btn = QPushButton("×")
+        close_btn = QPushButton()
         close_btn.setCursor(Qt.PointingHandCursor)
-        close_btn.setFixedSize(26, 26)
+        close_btn.setFixedSize(28, 28)
+        close_btn.setIcon(icons.svg_icon("x", "#64748B", 15))
+        close_btn.setIconSize(QSize(15, 15))
+        close_btn.setToolTip("Close Assistant (Esc)")
         close_btn.setStyleSheet(
-            "background: transparent; color: #374151; border: none; "
-            "font-size: 18px; font-weight: 600; padding: 0;"
+            """
+            QPushButton {
+                background: transparent; border: none; border-radius: 7px;
+                padding: 0; min-height: 0;
+            }
+            QPushButton:hover { background: #F1F5F9; }
+            """
         )
         close_btn.clicked.connect(self._close_drawer)
         h_layout.addWidget(close_btn)
         root.addWidget(header)
 
-        # Quick-prompt chips (2 compact rows)
+        # Quick-prompt strip
         chips_wrap = QFrame()
+        chips_wrap.setObjectName("assistantQuickStrip")
         chips_wrap.setStyleSheet(
-            f"background: {COLORS['surface']}; border-bottom: 1px solid {COLORS['border']};"
+            f"QFrame#assistantQuickStrip {{ background: #F8FAFC; border: none; border-bottom: 1px solid {COLORS['border']}; }}"
         )
         chips_v = QVBoxLayout(chips_wrap)
-        chips_v.setContentsMargins(10, 8, 10, 8)
+        chips_v.setContentsMargins(12, 9, 12, 10)
         chips_v.setSpacing(6)
+
+        qp_lbl = QLabel("QUICK PROMPTS")
+        qp_lbl.setStyleSheet(
+            "color: #94A3B8; font-size: 9.5px; font-weight: 700; "
+            "letter-spacing: 0.6px; background: transparent;"
+        )
+        chips_v.addWidget(qp_lbl)
+
         for row_slice in (_QUICK_PROMPTS[:3], _QUICK_PROMPTS[3:]):
             row = QHBoxLayout()
             row.setSpacing(6)
@@ -290,8 +394,16 @@ class AssistantDrawer(QFrame):
                 chip = QPushButton(label)
                 chip.setCursor(Qt.PointingHandCursor)
                 chip.setStyleSheet(
-                    "background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; "
-                    "border-radius: 11px; padding: 4px 8px; font-size: 11px; font-weight: 600;"
+                    """
+                    QPushButton {
+                        background: #FFFFFF; color: #334155; border: 1px solid #E2E8F0;
+                        border-radius: 12px; padding: 4px 9px; font-size: 11px; font-weight: 600;
+                        min-height: 16px;
+                    }
+                    QPushButton:hover {
+                        background: #EFF6FF; color: #1D4ED8; border-color: #93C5FD;
+                    }
+                    """
                 )
                 chip.clicked.connect(lambda _=False, p=prompt: self.submit_query(p))
                 row.addWidget(chip)
@@ -305,49 +417,99 @@ class AssistantDrawer(QFrame):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setStyleSheet(f"QScrollArea {{ background: {COLORS['background']}; border: none; }}")
         self.thread_widget = QWidget()
-        self.thread_widget.setStyleSheet(f"background: {COLORS['background']};")
+        self.thread_widget.setObjectName("assistantThread")
+        self.thread_widget.setStyleSheet(f"#assistantThread {{ background: {COLORS['background']}; }}")
         self.thread_layout = QVBoxLayout(self.thread_widget)
-        self.thread_layout.setContentsMargins(10, 10, 10, 10)
+        self.thread_layout.setContentsMargins(12, 12, 12, 12)
         self.thread_layout.setSpacing(10)
         self.thread_layout.addStretch()
         self.scroll.setWidget(self.thread_widget)
         root.addWidget(self.scroll, 1)
 
-        # Input bar
-        input_wrap = QFrame()
-        input_wrap.setStyleSheet(
-            f"background: {COLORS['surface']}; border-top: 1px solid {COLORS['border']};"
+        # Unified bottom composer
+        footer = QFrame()
+        footer.setObjectName("assistantFooter")
+        footer.setStyleSheet(
+            f"QFrame#assistantFooter {{ background: #FFFFFF; border: none; border-top: 1px solid {COLORS['border']}; }}"
         )
-        i_layout = QHBoxLayout(input_wrap)
-        i_layout.setContentsMargins(10, 8, 10, 8)
-        i_layout.setSpacing(6)
+        f_v = QVBoxLayout(footer)
+        f_v.setContentsMargins(12, 10, 12, 9)
+        f_v.setSpacing(5)
+
+        composer = QFrame()
+        composer.setObjectName("assistantComposer")
+        composer.setStyleSheet(
+            """
+            QFrame#assistantComposer {
+                background: #F8FAFC;
+                border: 1px solid #D1D5DB;
+                border-radius: 10px;
+            }
+            """
+        )
+        c_row = QHBoxLayout(composer)
+        c_row.setContentsMargins(10, 4, 5, 4)
+        c_row.setSpacing(6)
 
         self.input_box = QLineEdit()
-        self.input_box.setPlaceholderText("Ask or type a command (e.g. overdue, issue...)")
+        self.input_box.setPlaceholderText("Ask or type a command...")
+        self.input_box.setStyleSheet(
+            """
+            QLineEdit {
+                background: transparent;
+                border: none;
+                padding: 4px 2px;
+                font-size: 12.5px;
+                color: #0F172A;
+                min-height: 22px;
+            }
+            QLineEdit:focus { border: none; }
+            """
+        )
         self.input_box.returnPressed.connect(self._on_send_clicked)
-        i_layout.addWidget(self.input_box, 1)
+        c_row.addWidget(self.input_box, 1)
 
-        self.send_btn = theme.make_button("Send", "primary")
-        self.send_btn.setStyleSheet("padding: 7px 14px; font-size: 12px;")
+        self.send_btn = QPushButton()
+        self.send_btn.setCursor(Qt.PointingHandCursor)
+        self.send_btn.setFixedSize(30, 30)
+        self.send_btn.setIcon(icons.svg_icon("send", "#FFFFFF", 14))
+        self.send_btn.setIconSize(QSize(14, 14))
+        self.send_btn.setToolTip("Send message")
+        self.send_btn.setStyleSheet(
+            """
+            QPushButton {
+                background: #2563EB; border: none; border-radius: 8px;
+                padding: 0; min-height: 0;
+            }
+            QPushButton:hover { background: #1D4ED8; }
+            QPushButton:disabled { background: #93C5FD; }
+            """
+        )
         self.send_btn.clicked.connect(self._on_send_clicked)
-        i_layout.addWidget(self.send_btn)
-        root.addWidget(input_wrap)
+        c_row.addWidget(self.send_btn)
+        f_v.addWidget(composer)
+
+        hint = QLabel("Press Enter to send  ·  Esc to close")
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent;")
+        f_v.addWidget(hint)
+        root.addWidget(footer)
 
     # -- Public API ---------------------------------------------------------
     def refresh_mode_badge(self) -> None:
         cfg = local_llm_service.get_ai_config()
         if cfg["ai_mode"] == "ollama" and cfg["ollama_model"]:
             model_short = cfg["ollama_model"][:16]
-            self.mode_badge.setText(f"AI · {model_short}")
+            self.mode_badge.setText(f"● AI · {model_short}")
             self.mode_badge.setStyleSheet(
-                "background: #DBEAFE; color: #1E40AF; border-radius: 9px; "
-                "padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                "background: #DBEAFE; color: #1D4ED8; border-radius: 8px; "
+                "padding: 1px 7px; font-size: 10px; font-weight: 700;"
             )
         else:
-            self.mode_badge.setText("Offline · NLU")
+            self.mode_badge.setText("● Offline · NLU")
             self.mode_badge.setStyleSheet(
-                "background: #DCFCE7; color: #166534; border-radius: 9px; "
-                "padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                "background: #DCFCE7; color: #15803D; border-radius: 8px; "
+                "padding: 1px 7px; font-size: 10px; font-weight: 700;"
             )
 
     def focus_input(self) -> None:
@@ -356,6 +518,7 @@ class AssistantDrawer(QFrame):
     def clear_chat(self) -> None:
         for widget in self._messages:
             self.thread_layout.removeWidget(widget)
+            widget.hide()
             widget.deleteLater()
         self._messages.clear()
         self._confirmation_cards.clear()
@@ -373,18 +536,16 @@ class AssistantDrawer(QFrame):
             try:
                 response = assistant_service.handle_query(query, context=self._context)
             except (ServiceError, database.DatabaseError) as exc:
-                response = AssistantResponse(reply=f"Sorry, I could not complete that: {exc}", ok=False)
+                response = AssistantResponse(
+                    reply=f"Sorry, I could not complete that: {exc}", ok=False
+                )
             self._add_assistant_bubble(response)
             return
 
         # Non-blocking Local AI (Ollama) query with automatic offline fallback.
         self.input_box.setEnabled(False)
         self.send_btn.setEnabled(False)
-        thinking = QLabel("Thinking with local AI...")
-        thinking.setStyleSheet(
-            "background: #EFF6FF; color: #1E40AF; border: 1px solid #BFDBFE; "
-            "border-radius: 10px; padding: 8px 11px; font-size: 12px; font-style: italic;"
-        )
+        thinking = self._build_thinking_pill()
         self._append_widget(thinking)
 
         worker = Worker(local_llm_service.ask_with_fallback, query, self._context)
@@ -397,16 +558,16 @@ class AssistantDrawer(QFrame):
             self.send_btn.setEnabled(True)
             response, source = result
             if source == "offline":
-                self.mode_badge.setText("Offline fallback")
+                self.mode_badge.setText("● Offline fallback")
                 self.mode_badge.setStyleSheet(
-                    "background: #FEF3C7; color: #92400E; border-radius: 9px; "
-                    "padding: 2px 7px; font-size: 10px; font-weight: 700;"
+                    "background: #FEF3C7; color: #B45309; border-radius: 8px; "
+                    "padding: 1px 7px; font-size: 10px; font-weight: 700;"
                 )
             else:
                 self.refresh_mode_badge()
             self._add_assistant_bubble(response)
 
-        def _error(msg):
+        def _error(_msg):
             self._pending_workers.discard(worker)
             self._remove_widget(thinking)
             self.input_box.setEnabled(True)
@@ -414,12 +575,34 @@ class AssistantDrawer(QFrame):
             try:
                 resp = assistant_service.handle_query(query, context=self._context)
             except (ServiceError, database.DatabaseError) as exc:
-                resp = AssistantResponse(reply=f"Sorry, I could not complete that: {exc}", ok=False)
+                resp = AssistantResponse(
+                    reply=f"Sorry, I could not complete that: {exc}", ok=False
+                )
             self._add_assistant_bubble(resp)
 
         worker.signals.finished.connect(_finish)
         worker.signals.error.connect(_error)
         QThreadPool.globalInstance().start(worker)
+
+    def _build_thinking_pill(self) -> QFrame:
+        pill = QFrame()
+        pill.setObjectName("thinkingPill")
+        pill.setStyleSheet(
+            "QFrame#thinkingPill { background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 10px; }"
+        )
+        row = QHBoxLayout(pill)
+        row.setContentsMargins(10, 7, 12, 7)
+        row.setSpacing(7)
+        ic = QLabel()
+        ic.setPixmap(icons.svg_pixmap("sparkles", "#2563EB", 13))
+        row.addWidget(ic)
+        lbl = QLabel("Thinking with local AI...")
+        lbl.setStyleSheet(
+            "color: #1D4ED8; font-size: 12px; font-weight: 500; font-style: italic; background: transparent;"
+        )
+        row.addWidget(lbl)
+        row.addStretch()
+        return pill
 
     def _remove_widget(self, widget: QWidget) -> None:
         if widget in self._messages:
@@ -459,31 +642,86 @@ class AssistantDrawer(QFrame):
         bar.setValue(bar.maximum())
 
     def _add_welcome(self):
-        self._add_assistant_bubble(
-            AssistantResponse(
-                reply=(
-                    "Hi! I'm your offline library assistant. Try:\n"
-                    "• overdue books class 10\n"
-                    "• issue Mathematics to STU001\n"
-                    "• return STU001 book\n"
-                    "• add book / add student"
-                )
-            )
+        card = QFrame()
+        card.setObjectName("assistantBubble")
+        card.setStyleSheet(
+            f"""
+            QFrame#assistantBubble {{
+                background: {COLORS['surface']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 12px;
+            }}
+            """
         )
+        v = QVBoxLayout(card)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(
+            icons.icon_badge("sparkles", fg="#2563EB", bg="#EFF6FF", box_size=26, icon_size=14, radius=7)
+        )
+        title = QLabel("Hi! Ready to help")
+        title.setStyleSheet("color: #0F172A; font-size: 13px; font-weight: 700; background: transparent;")
+        head.addWidget(title)
+        head.addStretch()
+        v.addLayout(head)
+
+        sub = QLabel("Ask in English or Manglish, or tap an example:")
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color: #64748B; font-size: 12px; background: transparent;")
+        v.addWidget(sub)
+
+        for example in _WELCOME_EXAMPLES:
+            btn = QPushButton(f"  {example}")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setIcon(icons.svg_icon("chevron_right", "#94A3B8", 13))
+            btn.setIconSize(QSize(13, 13))
+            btn.setStyleSheet(
+                """
+                QPushButton {
+                    text-align: left;
+                    background: #F8FAFC;
+                    color: #334155;
+                    border: 1px solid #E2E8F0;
+                    border-radius: 8px;
+                    padding: 6px 10px;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    min-height: 18px;
+                }
+                QPushButton:hover {
+                    background: #EFF6FF;
+                    color: #1D4ED8;
+                    border-color: #BFDBFE;
+                }
+                """
+            )
+            btn.clicked.connect(lambda _=False, q=example: self.submit_query(q))
+            v.addWidget(btn)
+
+        self._append_widget(card)
 
     def _add_user_bubble(self, text: str):
         row = QWidget()
         row.setStyleSheet("background: transparent;")
         layout = QHBoxLayout(row)
-        layout.setContentsMargins(36, 0, 0, 0)
+        layout.setContentsMargins(42, 0, 0, 0)
         layout.addStretch()
 
         bubble = QLabel(text)
         bubble.setWordWrap(True)
         bubble.setTextInteractionFlags(Qt.TextSelectableByMouse)
         bubble.setStyleSheet(
-            f"background: {COLORS['primary']}; color: #FFFFFF; "
-            "border-radius: 10px; padding: 8px 11px; font-size: 12px;"
+            f"""
+            background: {COLORS['primary']};
+            color: #FFFFFF;
+            border-radius: 12px;
+            padding: 8px 12px;
+            font-size: 12.5px;
+            font-weight: 500;
+            """
         )
         layout.addWidget(bubble)
         self._append_widget(row)
@@ -496,18 +734,31 @@ class AssistantDrawer(QFrame):
             QFrame#assistantBubble {{
                 background: {COLORS['surface']};
                 border: 1px solid {COLORS['border']};
-                border-radius: 10px;
+                border-radius: 12px;
             }}
             """
         )
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(10, 9, 10, 9)
+        layout.setContentsMargins(12, 10, 12, 11)
         layout.setSpacing(8)
+
+        # Micro header
+        micro = QHBoxLayout()
+        micro.setSpacing(5)
+        ic = QLabel()
+        ic.setPixmap(icons.svg_pixmap("sparkles", "#2563EB", 12))
+        ic.setStyleSheet("background: transparent;")
+        micro.addWidget(ic)
+        name = QLabel("Assistant")
+        name.setStyleSheet("color: #64748B; font-size: 10.5px; font-weight: 700; background: transparent;")
+        micro.addWidget(name)
+        micro.addStretch()
+        layout.addLayout(micro)
 
         text_lbl = QLabel(response.reply)
         text_lbl.setWordWrap(True)
         text_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        text_lbl.setStyleSheet("color: #111827; font-size: 12px;")
+        text_lbl.setStyleSheet("color: #0F172A; font-size: 12.5px; background: transparent;")
         layout.addWidget(text_lbl)
 
         # Compact inline preview table (capped at 15 rows).
@@ -526,9 +777,24 @@ class AssistantDrawer(QFrame):
                 btn = QPushButton(choice.label)
                 btn.setCursor(Qt.PointingHandCursor)
                 btn.setStyleSheet(
-                    "text-align: left; background: #EFF6FF; color: #1E40AF; "
-                    "border: 1px solid #BFDBFE; border-radius: 6px; "
-                    "padding: 6px 8px; font-size: 11px; font-weight: 600;"
+                    """
+                    QPushButton {
+                        text-align: left;
+                        background: #FFFFFF;
+                        color: #1E293B;
+                        border: 1px solid #E2E8F0;
+                        border-radius: 8px;
+                        padding: 6px 10px;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        min-height: 18px;
+                    }
+                    QPushButton:hover {
+                        background: #EFF6FF;
+                        color: #1D4ED8;
+                        border-color: #93C5FD;
+                    }
+                    """
                 )
                 btn.clicked.connect(lambda _=False, c=choice: self._on_choice_clicked(c))
                 choices_wrap.addWidget(btn)
@@ -548,22 +814,18 @@ class AssistantDrawer(QFrame):
             footer = QHBoxLayout()
             footer.setSpacing(6)
             if response.export_rows and response.export_columns:
-                exp_btn = QPushButton("Export Excel")
-                exp_btn.setCursor(Qt.PointingHandCursor)
-                exp_btn.setStyleSheet(
-                    "background: #DCFCE7; color: #166534; border: 1px solid #BBF7D0; "
-                    "border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600;"
+                exp_btn = theme.make_button(
+                    "Export Excel", "secondary", icon_name="download", icon_size=13
                 )
+                exp_btn.setStyleSheet("padding: 4px 10px; font-size: 11px; min-height: 18px;")
                 exp_btn.clicked.connect(lambda _=False, r=response: self._export_response(r))
                 footer.addWidget(exp_btn)
             if response.nav_target:
                 page_idx, label = response.nav_target
-                nav_btn = QPushButton(label)
-                nav_btn.setCursor(Qt.PointingHandCursor)
-                nav_btn.setStyleSheet(
-                    "background: #F3F4F6; color: #111827; border: 1px solid #D1D5DB; "
-                    "border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600;"
+                nav_btn = theme.make_button(
+                    label, "secondary", icon_name="arrow_right", icon_size=13
                 )
+                nav_btn.setStyleSheet("padding: 4px 10px; font-size: 11px; min-height: 18px;")
                 nav_btn.clicked.connect(lambda _=False, idx=page_idx: self._navigate(idx))
                 footer.addWidget(nav_btn)
             footer.addStretch()
@@ -577,8 +839,16 @@ class AssistantDrawer(QFrame):
                 pill = QPushButton(sug.label)
                 pill.setCursor(Qt.PointingHandCursor)
                 pill.setStyleSheet(
-                    "background: #F1F5F9; color: #334155; border: 1px solid #CBD5E1; "
-                    "border-radius: 10px; padding: 3px 8px; font-size: 10px; font-weight: 600;"
+                    """
+                    QPushButton {
+                        background: #F8FAFC; color: #475569; border: 1px solid #E2E8F0;
+                        border-radius: 10px; padding: 3px 8px; font-size: 10.5px; font-weight: 600;
+                        min-height: 14px;
+                    }
+                    QPushButton:hover {
+                        background: #EFF6FF; color: #1D4ED8; border-color: #93C5FD;
+                    }
+                    """
                 )
                 pill.clicked.connect(lambda _=False, s=sug: self._on_choice_clicked(s))
                 sug_row.addWidget(pill)
@@ -587,52 +857,72 @@ class AssistantDrawer(QFrame):
 
         self._append_widget(card)
 
-    def _build_preview_table(self, response: AssistantResponse) -> QTableWidget:
+    def _build_preview_table(self, response: AssistantResponse) -> QFrame:
         shown = response.rows[:assistant_service.MAX_PREVIEW_ROWS]
+        wrap = QFrame()
+        wrap.setObjectName("previewTableWrap")
+        wrap.setStyleSheet(
+            f"QFrame#previewTableWrap {{ background: #FFFFFF; border: 1px solid {COLORS['border']}; border-radius: 8px; }}"
+        )
+        wv = QVBoxLayout(wrap)
+        wv.setContentsMargins(1, 1, 1, 1)
+
         table = QTableWidget(len(shown), len(response.columns))
-        table.setHorizontalHeaderLabels(response.columns)
+        table.setHorizontalHeaderLabels([c.upper() for c in response.columns])
+        table.setShowGrid(False)
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QTableWidget.NoEditTriggers)
         table.setSelectionMode(QTableWidget.NoSelection)
-        table.setAlternatingRowColors(True)
+        table.setFocusPolicy(Qt.NoFocus)
         table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        table.setStyleSheet("QTableWidget { font-size: 11px; } QHeaderView::section { padding: 4px; font-size: 11px; } QTableWidget::item { padding: 3px 5px; }")
+        table.setStyleSheet(
+            """
+            QTableWidget { font-size: 11px; color: #0F172A; border: none; background: #FFFFFF; }
+            QHeaderView::section {
+                background: #F8FAFC; color: #64748B; padding: 5px 7px;
+                font-size: 9.5px; font-weight: 700; border: none; border-bottom: 1px solid #E5E7EB;
+            }
+            QTableWidget::item {
+                padding: 4px 7px; border: none; border-bottom: 1px solid #F1F5F9;
+            }
+            """
+        )
         for r_idx, row in enumerate(shown):
-            table.setRowHeight(r_idx, 26)
+            table.setRowHeight(r_idx, 28)
             for c_idx, key in enumerate(response.row_keys):
                 val = row.get(key)
                 table.setItem(r_idx, c_idx, QTableWidgetItem("" if val is None else str(val)))
         header = table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setStretchLastSection(True)
-        table.setFixedHeight(min(220, 32 + len(shown) * 26))
-        return table
+        table.setFixedHeight(min(220, 30 + len(shown) * 28))
+        wv.addWidget(table)
+        return wrap
 
     def _build_copy_block(self, copy_text: str) -> QWidget:
         wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
         v = QVBoxLayout(wrap)
         v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(4)
+        v.setSpacing(6)
         edit = QPlainTextEdit(copy_text)
         edit.setReadOnly(True)
         edit.setFixedHeight(130)
         edit.setStyleSheet(
-            "background: #F8FAFC; color: #111827; border: 1px solid #E5E7EB; "
-            "border-radius: 6px; font-size: 11px;"
+            f"background: #F8FAFC; color: #0F172A; border: 1px solid {COLORS['border']}; "
+            "border-radius: 8px; padding: 6px; font-size: 11px;"
         )
         v.addWidget(edit)
-        btn = QPushButton("Copy Notice")
-        btn.setCursor(Qt.PointingHandCursor)
-        btn.setStyleSheet(
-            "background: #FFFFFF; color: #111827; border: 1px solid #D1D5DB; "
-            "border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600;"
-        )
+
+        btn = theme.make_button("Copy Notice", "secondary", icon_name="copy", icon_size=13)
+        btn.setStyleSheet("padding: 4px 10px; font-size: 11px; min-height: 18px;")
 
         def _copy():
             cb = QApplication.clipboard()
             if cb is not None:
                 cb.setText(copy_text)
             btn.setText("Copied!")
+            btn.setIcon(icons.svg_icon("check", "#15803D", 13))
 
         btn.clicked.connect(_copy)
         row = QHBoxLayout()
@@ -661,7 +951,10 @@ class AssistantDrawer(QFrame):
 
     def _export_response(self, response: AssistantResponse):
         title = response.export_title or "Assistant Export"
-        slug = "".join(c.lower() if c.isalnum() else "_" for c in title).strip("_")[:60] or "assistant_export"
+        slug = (
+            "".join(c.lower() if c.isalnum() else "_" for c in title).strip("_")[:60]
+            or "assistant_export"
+        )
         filename = f"{slug}_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.xlsx"
 
         def on_ok(path):

@@ -37,8 +37,13 @@ def dashboard_summary() -> dict:
             (utils.today_str(),),
             default=0,
         ))
+        unique_titles = int(database.fetch_value(
+            "SELECT COUNT(*) FROM books",
+            default=0,
+        ))
         return {
             "total_books": total_books,
+            "unique_titles": unique_titles,
             "available_books": available_books,
             "issued_books": issued_books,
             "total_students": total_students,

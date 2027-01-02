@@ -1,10 +1,9 @@
-"""Settings page: school/library config, and backup/restore controls."""
+"""Settings page: general config, circulation defaults, backups, and AI assistant."""
 
 import logging
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -12,7 +11,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QPushButton,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
@@ -21,14 +19,14 @@ from PySide6.QtWidgets import (
 
 from app import config, database, utils
 from services import ServiceError, backup_service, excel_service, local_llm_service
-from ui import theme
+from ui import icons, theme
 from ui.workers import run_worker
 
 logger = logging.getLogger(__name__)
 
 
 class SettingsPage(QWidget):
-    """Configuration form plus backup/restore actions."""
+    """Configuration form plus calm backup/restore and AI assistant cards."""
 
     settings_updated = Signal(dict)
 
@@ -38,151 +36,311 @@ class SettingsPage(QWidget):
         self._build_ui()
 
     def _build_ui(self):
+        self.setObjectName("settingsPage")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet(f"QScrollArea {{ background: {config.COLORS['background']}; border: none; }}")
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(
+            f"QScrollArea {{ background: {config.COLORS['background']}; border: none; }}"
+        )
         outer.addWidget(scroll)
 
         container = QWidget()
-        container.setStyleSheet(f"background: {config.COLORS['background']};")
+        container.setObjectName("settingsContainer")
+        container.setStyleSheet(f"#settingsContainer {{ background: {config.COLORS['background']}; }}")
         scroll.setWidget(container)
 
         layout = QVBoxLayout(container)
         layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(16)
+        layout.setSpacing(18)
 
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
         title = QLabel("Settings")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("Manage school, library, AI assistant, and backup settings.")
+        subtitle = QLabel(
+            "Configure school details, circulation defaults, AI assistant, and database backups."
+        )
         subtitle.setObjectName("pageSubtitle")
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
+        title_col.addWidget(title)
+        title_col.addWidget(subtitle)
+        layout.addLayout(title_col)
 
         columns = QHBoxLayout()
-        columns.setSpacing(16)
-        columns.addWidget(self._settings_card(), 1)
-        columns.addWidget(self._backup_card(), 1)
+        columns.setSpacing(18)
+        columns.addWidget(self._settings_card(), 56)
+
+        right_col = QVBoxLayout()
+        right_col.setSpacing(16)
+        right_col.addWidget(self._backup_card())
+        right_col.addWidget(self._danger_card())
+        right_col.addStretch()
+        columns.addLayout(right_col, 44)
         layout.addLayout(columns)
+
         layout.addWidget(self._ai_card())
         layout.addStretch()
+
+    def _field_label(self, text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setObjectName("fieldLabel")
+        return lbl
 
     def _settings_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("card")
         v = QVBoxLayout(card)
-        v.setContentsMargins(18, 16, 18, 18)
-        v.setSpacing(12)
+        v.setContentsMargins(22, 20, 22, 20)
+        v.setSpacing(14)
 
-        header = QLabel("General Settings")
+        head_col = QVBoxLayout()
+        head_col.setSpacing(2)
+        header = QLabel("General & Circulation Settings")
         header.setObjectName("sectionTitle")
-        v.addWidget(header)
+        sub = QLabel("Manage school identity, circulation rules, and local storage paths.")
+        sub.setObjectName("hintLabel")
+        head_col.addWidget(header)
+        head_col.addWidget(sub)
+        v.addLayout(head_col)
 
-        form = QFormLayout()
-        form.setSpacing(10)
+        # School Name + Library Name side by side
+        names_row = QHBoxLayout()
+        names_row.setSpacing(14)
 
+        school_box = QVBoxLayout()
+        school_box.setSpacing(5)
+        school_box.addWidget(self._field_label("School Name"))
         self.school_input = QLineEdit()
+        school_box.addWidget(self.school_input)
+        names_row.addLayout(school_box, 1)
+
+        lib_box = QVBoxLayout()
+        lib_box.setSpacing(5)
+        lib_box.addWidget(self._field_label("Library Name"))
         self.library_input = QLineEdit()
+        lib_box.addWidget(self.library_input)
+        names_row.addLayout(lib_box, 1)
+        v.addLayout(names_row)
+
+        # Compact Default Loan Period
+        due_box = QVBoxLayout()
+        due_box.setSpacing(5)
+        due_box.addWidget(self._field_label("Default Loan Period"))
         self.due_input = QSpinBox()
         self.due_input.setRange(1, 365)
+        self.due_input.setSuffix(" days")
+        self.due_input.setFixedWidth(155)
+        due_box.addWidget(self.due_input)
+        due_hint = QLabel("Applied automatically when issuing books")
+        due_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        due_box.addWidget(due_hint)
+        v.addLayout(due_box)
+
+        # Backup Folder
+        bpath_box = QVBoxLayout()
+        bpath_box.setSpacing(5)
+        bpath_box.addWidget(self._field_label("Backup Folder"))
+        backup_row = QHBoxLayout()
+        backup_row.setSpacing(8)
         self.backup_path_input = QLineEdit()
         self.backup_path_input.setReadOnly(True)
-        self.backup_browse = QPushButton("Browse")
-        self.backup_browse.setFixedWidth(80)
+        self.backup_browse = theme.make_button("Browse...", "secondary", icon_name="folder")
         self.backup_browse.clicked.connect(lambda: self._browse_folder("backup_path_input"))
+        backup_row.addWidget(self.backup_path_input, 1)
+        backup_row.addWidget(self.backup_browse)
+        bpath_box.addLayout(backup_row)
+        v.addLayout(bpath_box)
+
+        # Export Folder
+        epath_box = QVBoxLayout()
+        epath_box.setSpacing(5)
+        epath_box.addWidget(self._field_label("Export Folder"))
+        export_row = QHBoxLayout()
+        export_row.setSpacing(8)
         self.export_path_input = QLineEdit()
         self.export_path_input.setReadOnly(True)
-        self.export_browse = QPushButton("Browse")
-        self.export_browse.setFixedWidth(80)
+        self.export_browse = theme.make_button("Browse...", "secondary", icon_name="folder")
         self.export_browse.clicked.connect(lambda: self._browse_folder("export_path_input"))
+        export_row.addWidget(self.export_path_input, 1)
+        export_row.addWidget(self.export_browse)
+        epath_box.addLayout(export_row)
+        v.addLayout(epath_box)
 
-        self.auto_backup_checkbox = QCheckBox("Auto-backup database on exit (daily)")
+        # Thin divider + Automatic Exit Backup section
+        div = QFrame()
+        div.setFrameShape(QFrame.HLine)
+        div.setStyleSheet("background: #F1F5F9; max-height: 1px; border: none; margin: 4px 0;")
+        v.addWidget(div)
+
+        auto_head = QLabel("Automatic Exit Backup")
+        auto_head.setStyleSheet(
+            f"color: {config.COLORS['text_primary']}; font-size: 13px; font-weight: 700;"
+        )
+        v.addWidget(auto_head)
+
+        self.auto_backup_checkbox = theme.ToggleSwitch(
+            "Auto-backup database on exit (daily)"
+        )
+        v.addWidget(self.auto_backup_checkbox)
+
+        ret_box = QVBoxLayout()
+        ret_box.setSpacing(5)
+        ret_box.addWidget(self._field_label("Keep Auto-Backups"))
         self.retention_input = QSpinBox()
         self.retention_input.setRange(1, 365)
         self.retention_input.setSuffix(" days")
+        self.retention_input.setFixedWidth(155)
+        ret_box.addWidget(self.retention_input)
+        v.addLayout(ret_box)
 
-        form.addRow("School Name", self.school_input)
-        form.addRow("Library Name", self.library_input)
-        form.addRow("Default Due Days", self.due_input)
-        backup_row = QHBoxLayout()
-        backup_row.addWidget(self.backup_path_input, 1)
-        backup_row.addWidget(self.backup_browse)
-        form.addRow("Backup Folder", backup_row)
+        v.addStretch()
 
-        export_row = QHBoxLayout()
-        export_row.addWidget(self.export_path_input, 1)
-        export_row.addWidget(self.export_browse)
-        form.addRow("Export Folder", export_row)
-        form.addRow("Exit Backup", self.auto_backup_checkbox)
-        form.addRow("Keep Auto-Backups", self.retention_input)
-
-        v.addLayout(form)
-
-        save = theme.make_button("Save Settings", "primary")
+        save_row = QHBoxLayout()
+        save_row.addStretch()
+        save = theme.make_button("Save Settings", "primary", icon_name="check")
+        save.setMinimumWidth(145)
         save.clicked.connect(self._save_settings)
-        row = QHBoxLayout()
-        row.addStretch()
-        row.addWidget(save)
-        v.addLayout(row)
+        save_row.addWidget(save)
+        v.addLayout(save_row)
         return card
 
     def _backup_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("card")
         v = QVBoxLayout(card)
-        v.setContentsMargins(18, 16, 18, 18)
+        v.setContentsMargins(20, 18, 20, 18)
         v.setSpacing(12)
 
-        header = QLabel("Backup & Restore")
+        header = QLabel("Database Backup & Export")
         header.setObjectName("sectionTitle")
         v.addWidget(header)
 
-        self.backup_info = QLabel("")
-        self.backup_info.setObjectName("hintLabel")
-        self.backup_info.setWordWrap(True)
-        v.addWidget(self.backup_info)
+        self.backup_pill = theme.make_pill(
+            "● Last backup: Checking...",
+            bg="#DCFCE7", fg="#15803D",
+        )
+        self.backup_info = self.backup_pill.text_label
+        pill_row = QHBoxLayout()
+        pill_row.addWidget(self.backup_pill)
+        pill_row.addStretch()
+        v.addLayout(pill_row)
 
-        backup_btn = theme.make_button("Backup Database", "success")
-        backup_btn.clicked.connect(self._backup_database)
-        v.addWidget(backup_btn)
+        # Action row 1: Create Manual Backup
+        v.addWidget(self._action_subcard(
+            "database", "#EFF6FF", "#2563EB",
+            "Create Manual Backup",
+            "Save a SQLite snapshot to backups folder",
+            "Backup Now",
+            self._backup_database,
+        ))
 
-        excel_btn = theme.make_button("Export Full Excel Backup", "success")
-        excel_btn.clicked.connect(self._export_full_backup)
-        v.addWidget(excel_btn)
+        # Action row 2: Export Full Excel Workbook
+        v.addWidget(self._action_subcard(
+            "spreadsheet", "#ECFDF5", "#16A34A",
+            "Export Full Excel Workbook",
+            "Books, students, and full issue history (.xlsx)",
+            "Export Excel",
+            self._export_full_backup,
+        ))
+        return card
 
-        restore_btn = theme.make_button("Restore Backup", "danger")
-        restore_btn.clicked.connect(self._restore_backup)
-        v.addWidget(restore_btn)
+    def _action_subcard(
+        self, icon_name: str, icon_bg: str, icon_fg: str,
+        title: str, subtitle: str, btn_text: str, callback,
+    ) -> QFrame:
+        box = QFrame()
+        box.setObjectName("subCard")
+        row = QHBoxLayout(box)
+        row.setContentsMargins(12, 12, 12, 12)
+        row.setSpacing(12)
+
+        row.addWidget(icons.icon_badge(
+            icon_name, fg=icon_fg, bg=icon_bg, box_size=36, icon_size=18, radius=9
+        ))
+
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        t_lbl = QLabel(title)
+        t_lbl.setStyleSheet(
+            f"color: {config.COLORS['text_primary']}; font-size: 13px; font-weight: 600;"
+        )
+        s_lbl = QLabel(subtitle)
+        s_lbl.setStyleSheet("color: #64748B; font-size: 11px;")
+        s_lbl.setWordWrap(True)
+        col.addWidget(t_lbl)
+        col.addWidget(s_lbl)
+        row.addLayout(col, 1)
+
+        btn = theme.make_button(btn_text, "secondary")
+        btn.setMinimumWidth(104)
+        btn.clicked.connect(callback)
+        row.addWidget(btn)
+        return box
+
+    def _danger_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("dangerCard")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(20, 18, 20, 18)
+        v.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        ic = QLabel()
+        ic.setPixmap(icons.svg_pixmap("alert_triangle", "#DC2626", 18))
+        head.addWidget(ic)
+        title = QLabel("Danger Zone — Restore Backup")
+        title.setStyleSheet("color: #991B1B; font-size: 14px; font-weight: 700;")
+        head.addWidget(title)
+        head.addStretch()
+        v.addLayout(head)
 
         warning = QLabel(
-            "Restoring a backup replaces all current data. "
-            "A safety backup is created before restoring."
+            "Restoring a backup replaces all current library records. "
+            "An automatic safety snapshot is saved before restoring."
         )
-        warning.setObjectName("hintLabel")
+        warning.setStyleSheet("color: #7F1D1D; font-size: 12px;")
         warning.setWordWrap(True)
         v.addWidget(warning)
-        v.addStretch()
+
+        btn_row = QHBoxLayout()
+        restore_btn = theme.make_button(
+            "Restore from Backup File...", "dangerOutline", icon_name="return"
+        )
+        restore_btn.clicked.connect(self._restore_backup)
+        btn_row.addWidget(restore_btn)
+        btn_row.addStretch()
+        v.addLayout(btn_row)
         return card
 
     def _ai_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("card")
         v = QVBoxLayout(card)
-        v.setContentsMargins(18, 16, 18, 18)
-        v.setSpacing(10)
+        v.setContentsMargins(22, 18, 22, 18)
+        v.setSpacing(12)
 
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        head.addWidget(icons.icon_badge(
+            "sparkles", fg="#2563EB", bg="#EFF6FF", box_size=34, icon_size=17, radius=9
+        ))
+        col = QVBoxLayout()
+        col.setSpacing(1)
         header = QLabel("AI Assistant (Optional Local AI via Ollama)")
         header.setObjectName("sectionTitle")
-        v.addWidget(header)
-
         hint = QLabel(
             "Built-in Offline NLU runs in <5 ms on any PC (English + Manglish, 0 MB download). "
-            "Optionally enable local Ollama for full conversational tool-calling with automatic offline fallback."
+            "Optionally enable local Ollama for conversational tool-calling with automatic offline fallback."
         )
         hint.setObjectName("hintLabel")
         hint.setWordWrap(True)
-        v.addWidget(hint)
+        col.addWidget(header)
+        col.addWidget(hint)
+        head.addLayout(col, 1)
+        v.addLayout(head)
 
         form = QFormLayout()
         form.setSpacing(10)
@@ -199,6 +357,7 @@ class SettingsPage(QWidget):
         self.ollama_model_combo.addItems(["qwen2.5:1.5b", "qwen2.5:0.5b", "llama3.2:1b", "gemma2:2b"])
 
         model_row = QHBoxLayout()
+        model_row.setSpacing(8)
         model_row.addWidget(self.ollama_model_combo, 1)
         self.refresh_models_btn = theme.make_button("Refresh Models", "secondary")
         self.refresh_models_btn.clicked.connect(self._refresh_ollama_models)
@@ -208,9 +367,9 @@ class SettingsPage(QWidget):
         self.test_ai_btn.clicked.connect(self._test_ollama_connection)
         model_row.addWidget(self.test_ai_btn)
 
-        form.addRow("Assistant Mode", self.ai_mode_combo)
-        form.addRow("Ollama URL", self.ollama_url_input)
-        form.addRow("Ollama Model", model_row)
+        form.addRow(self._field_label("Assistant Mode"), self.ai_mode_combo)
+        form.addRow(self._field_label("Ollama URL"), self.ollama_url_input)
+        form.addRow(self._field_label("Ollama Model"), model_row)
         v.addLayout(form)
 
         self.ai_status_label = QLabel("")
@@ -230,21 +389,21 @@ class SettingsPage(QWidget):
             return
         if not models:
             self.ai_status_label.setText("Ollama responded, but no models are installed yet.")
-            self.ai_status_label.setStyleSheet("color: #92400E; font-size: 12px;")
+            self.ai_status_label.setStyleSheet("color: #B45309; font-size: 12px;")
             return
         self.ollama_model_combo.clear()
         self.ollama_model_combo.addItems(models)
         if current and current in models:
             self.ollama_model_combo.setCurrentText(current)
         self.ai_status_label.setText(f"Found {len(models)} installed model(s).")
-        self.ai_status_label.setStyleSheet("color: #166534; font-size: 12px;")
+        self.ai_status_label.setStyleSheet("color: #15803D; font-size: 12px;")
 
     def _test_ollama_connection(self):
         url = self.ollama_url_input.text().strip() or "http://localhost:11434"
         model = self.ollama_model_combo.currentText().strip()
         ok, msg = local_llm_service.test_connection(url, model)
         self.ai_status_label.setText(msg)
-        color = "#166534" if ok else "#DC2626"
+        color = "#15803D" if ok else "#DC2626"
         self.ai_status_label.setStyleSheet(f"color: {color}; font-size: 12px;")
 
     # -- Data --------------------------------------------------------------
@@ -257,9 +416,7 @@ class SettingsPage(QWidget):
             return
         self.school_input.setText(settings.get("school_name", ""))
         self.library_input.setText(settings.get("library_name", ""))
-        self.due_input.setValue(
-            utils.get_int_setting("default_due_days", 7, 1, 365)
-        )
+        self.due_input.setValue(utils.get_int_setting("default_due_days", 7, 1, 365))
         self.backup_path_input.setText(settings.get("backup_path", ""))
         self.export_path_input.setText(settings.get("export_path", ""))
         self.auto_backup_checkbox.setChecked(
@@ -279,13 +436,16 @@ class SettingsPage(QWidget):
         self.ollama_model_combo.setCurrentText(
             settings.get("ollama_model", config.DEFAULT_SETTINGS["ollama_model"])
         )
-        self.backup_info.setText(backup_text)
+        display_text = backup_text if backup_text.startswith("●") else f"● {backup_text}"
+        self.backup_info.setText(display_text)
 
     def _save_settings(self):
         auto_backup_val = "1" if self.auto_backup_checkbox.isChecked() else "0"
         retention_val = str(self.retention_input.value())
         ai_mode_val = str(self.ai_mode_combo.currentData() or "offline")
-        ollama_url_val = self.ollama_url_input.text().strip() or config.DEFAULT_SETTINGS["ollama_url"]
+        ollama_url_val = (
+            self.ollama_url_input.text().strip() or config.DEFAULT_SETTINGS["ollama_url"]
+        )
         ollama_model_val = self.ollama_model_combo.currentText().strip()
         try:
             utils.set_setting("school_name", self.school_input.text().strip())
@@ -343,12 +503,13 @@ class SettingsPage(QWidget):
         def on_err(msg):
             theme.show_error(self, msg)
 
-        run_worker(self.main_window or self, excel_service.export_full_backup, on_ok, on_err)
+        run_worker(
+            self.main_window or self, excel_service.export_full_backup, on_ok, on_err
+        )
 
     def _restore_backup(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select Backup Database File", "",
-            "Database Files (*.db)"
+            self, "Select Backup Database File", "", "Database Files (*.db)"
         )
         if not path:
             return
@@ -365,7 +526,9 @@ class SettingsPage(QWidget):
             self.main_window.reload_after_restore()
             message = "Backup restored successfully."
             if safety:
-                message += f"\n\nA safety copy of your previous data was saved at:\n{safety}"
+                message += (
+                    f"\n\nA safety copy of your previous data was saved at:\n{safety}"
+                )
             theme.show_success(self, message)
 
         def on_err(msg):

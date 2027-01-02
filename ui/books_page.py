@@ -1,12 +1,14 @@
-"""Books Management page: list, search, filter, add/edit, delete, Excel."""
+"""Books Management page: unified search/filter card, scannable table, and Excel."""
 
 from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -20,7 +22,14 @@ from PySide6.QtWidgets import (
 from app import config
 from services import ServiceError, book_service, excel_service
 from ui import theme
-from ui.table_helpers import ActionButtonsDelegate, DictTableModel
+from ui.table_helpers import (
+    ActionButtonsDelegate,
+    AvailabilityPillDelegate,
+    CategoryPillDelegate,
+    CleanRowDelegate,
+    DictTableModel,
+    StockCodeDelegate,
+)
 from ui.workers import run_worker
 
 
@@ -31,15 +40,19 @@ class BookFormDialog(QDialog):
         super().__init__(parent)
         self.book = book
         self.setWindowTitle("Edit Book" if book else "Add Book")
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(460)
         self._build_ui()
         if book:
             self._load(book)
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 22, 22, 22)
-        layout.setSpacing(12)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(14)
+
+        heading = QLabel("Edit Book Details" if self.book else "Add New Book")
+        heading.setObjectName("sectionTitle")
+        layout.addWidget(heading)
 
         form = QFormLayout()
         form.setSpacing(10)
@@ -59,7 +72,7 @@ class BookFormDialog(QDialog):
         self.price_input.setPrefix("₹ ")
         self.price_input.setValue(0.0)
         self.stock_no_input = QLineEdit()
-        self.stock_no_input.setPlaceholderText("Enter stock number")
+        self.stock_no_input.setPlaceholderText("e.g. STK-001")
         self.status_input = QComboBox()
         self.status_input.addItems(["ACTIVE", "INACTIVE"])
 
@@ -68,7 +81,7 @@ class BookFormDialog(QDialog):
         form.addRow("Category", self.category_input)
         form.addRow(self._req("Total Quantity"), self.total_input)
         form.addRow("Price", self.price_input)
-        form.addRow("Stock no", self.stock_no_input)
+        form.addRow("Stock No", self.stock_no_input)
         form.addRow("Status", self.status_input)
         layout.addLayout(form)
 
@@ -137,8 +150,7 @@ class BookFormDialog(QDialog):
 class BooksPage(QWidget):
     """Books Management screen."""
 
-    COLUMNS = ["ID", "Title", "Author", "Category",
-               "Total", "Available", "Stock no", "Price", "Actions"]
+    COLUMNS = ["STOCK NO", "TITLE", "AUTHOR", "CATEGORY", "AVAILABILITY", "PRICE", "ACTIONS"]
 
     def __init__(self, main_window):
         super().__init__()
@@ -148,105 +160,168 @@ class BooksPage(QWidget):
     def _build_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(14)
+        layout.setSpacing(16)
 
+        # Header row: title/subtitle on left, calm action group on right
+        header_row = QHBoxLayout()
+        header_row.setSpacing(10)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
         title = QLabel("Books Management")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("Manage all library books, quantities, and stock.")
+        subtitle = QLabel("Manage catalog inventory, stock codes, and availability.")
         subtitle.setObjectName("pageSubtitle")
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
+        title_col.addWidget(title)
+        title_col.addWidget(subtitle)
+        header_row.addLayout(title_col, 1)
 
-        # Action buttons
-        actions = QHBoxLayout()
-        add_btn = theme.make_button("Add Book", "primary")
-        add_btn.clicked.connect(self._add_book)
-        import_btn = theme.make_button("Import from Excel", "secondary")
+        import_btn = theme.make_button("Import Excel", "secondary", icon_name="upload")
         import_btn.clicked.connect(self._import_excel)
-        export_btn = theme.make_button("Export to Excel", "success")
+        export_btn = theme.make_button("Export Excel", "secondary", icon_name="download")
         export_btn.clicked.connect(self._export_excel)
-        actions.addWidget(add_btn)
-        actions.addWidget(import_btn)
-        actions.addWidget(export_btn)
-        actions.addStretch()
-        layout.addLayout(actions)
+        add_btn = theme.make_button("Add Book", "primary", icon_name="plus")
+        add_btn.clicked.connect(self._add_book)
+        header_row.addWidget(import_btn)
+        header_row.addWidget(export_btn)
+        header_row.addWidget(add_btn)
+        layout.addLayout(header_row)
 
-        # Search + filters
-        filters = QHBoxLayout()
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText(
-            "Search by title, author, or category"
+        # Unified card containing filter toolbar + table + footer
+        card = QFrame()
+        card.setObjectName("card")
+        card_v = QVBoxLayout(card)
+        card_v.setContentsMargins(0, 0, 0, 0)
+        card_v.setSpacing(0)
+
+        # Filter toolbar
+        toolbar = QFrame()
+        toolbar.setObjectName("cardToolbar")
+        toolbar.setStyleSheet(
+            "QFrame#cardToolbar { background: transparent; border: none; border-bottom: 1px solid #F1F5F9; }"
+        )
+        t_row = QHBoxLayout(toolbar)
+        t_row.setContentsMargins(16, 14, 16, 14)
+        t_row.setSpacing(10)
+
+        self.search_input = theme.make_search_input(
+            "Search by title, author, category, or stock no..."
         )
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(80)
         self._search_timer.timeout.connect(self.refresh)
         self.search_input.textChanged.connect(lambda _: self._search_timer.start())
+        t_row.addWidget(self.search_input, 1)
+
         self.status_filter = QComboBox()
-        self.status_filter.addItems(["All Status", "Active", "Inactive"])
+        self.status_filter.addItems(["Status: All", "Status: Active", "Status: Inactive"])
+        self.status_filter.setMinimumWidth(140)
         self.status_filter.currentIndexChanged.connect(self.refresh)
+        t_row.addWidget(self.status_filter)
+
         self.avail_filter = QComboBox()
-        self.avail_filter.addItems(["All", "In Stock", "Issued"])
+        self.avail_filter.addItems(["Stock: All", "Stock: In Stock", "Stock: Issued"])
+        self.avail_filter.setMinimumWidth(140)
         self.avail_filter.currentIndexChanged.connect(self.refresh)
-        filters.addWidget(self.search_input, 3)
-        filters.addWidget(self.status_filter, 1)
-        filters.addWidget(self.avail_filter, 1)
-        layout.addLayout(filters)
+        t_row.addWidget(self.avail_filter)
+
+        self.showing_label = QLabel("")
+        self.showing_label.setStyleSheet("color: #64748B; font-size: 12px; padding-left: 6px;")
+        t_row.addWidget(self.showing_label)
+        card_v.addWidget(toolbar)
 
         # Virtualized Table
         self.model = DictTableModel(
             self.COLUMNS,
             row_fn=lambda b: (
-                str(b["id"]),
+                (b.get("stock_no") or "").strip() or f"#{b['id']}",
                 b.get("title") or "",
                 b.get("author") or "",
                 b.get("category") or "",
-                str(b.get("total_quantity", 0)),
-                str(b.get("available_quantity", 0)),
-                b.get("stock_no") or "",
-                f"₹{float(b.get('price', 0)):.2f}",
+                f"{int(b.get('available_quantity', 0))} / {int(b.get('total_quantity', 0))}",
+                f"₹{float(b.get('price', 0)):,.2f}",
                 "",
             ),
+            fg_fn=lambda _b, col: "#475569" if col in (2, 5) else None,
+            align_fn=self._align_for_col,
+            font_fn=self._font_for_col,
             sort_key_fn=self._sort_key,
             parent=self,
         )
         self.table = QTableView()
         self.table.setModel(self.model)
+        self.table.setShowGrid(False)
+        self.table.setMouseTracking(True)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(56)
+        self.table.verticalHeader().setDefaultSectionSize(52)
         self.table.setEditTriggers(QTableView.NoEditTriggers)
         self.table.setSelectionBehavior(QTableView.SelectRows)
-        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionMode(QTableView.SingleSelection)
         self.table.setSortingEnabled(True)
+
+        self.table.setItemDelegate(CleanRowDelegate(self.table))
+        self.table.setItemDelegateForColumn(0, StockCodeDelegate(self.table))
+        self.table.setItemDelegateForColumn(3, CategoryPillDelegate(self.table))
+        self.table.setItemDelegateForColumn(4, AvailabilityPillDelegate(self.table))
         self.actions_delegate = ActionButtonsDelegate(
             [
-                ("edit", "Edit", "secondary", 72),
-                ("delete", "Delete", "danger", 82),
+                ("edit", "Edit", "outline", 74, "edit"),
+                ("delete", "", "icon_danger", 36, "trash"),
             ],
             parent=self.table,
+            spacing=8,
+            height=32,
         )
         self.actions_delegate.clicked.connect(self._on_action)
-        self.table.setItemDelegateForColumn(8, self.actions_delegate)
+        self.table.setItemDelegateForColumn(6, self.actions_delegate)
+
         header = self.table.horizontalHeader()
-        header.setDefaultAlignment(Qt.AlignCenter)
+        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         header.setSortIndicator(-1, Qt.AscendingOrder)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
-        for col, width in ((0, 60), (2, 160), (3, 140), (4, 80),
-                           (5, 100), (6, 120), (7, 110), (8, 200)):
+        for col, width in ((0, 112), (2, 180), (3, 155), (4, 118), (5, 110), (6, 140)):
             header.setSectionResizeMode(col, QHeaderView.Fixed)
             self.table.setColumnWidth(col, width)
-        layout.addWidget(self.table)
+        card_v.addWidget(self.table, 1)
 
+        # Card footer
+        footer = QFrame()
+        footer.setStyleSheet(
+            "background: #FFFFFF; border: none; border-top: 1px solid #F1F5F9; "
+            "border-bottom-left-radius: 12px; border-bottom-right-radius: 12px;"
+        )
+        f_row = QHBoxLayout(footer)
+        f_row.setContentsMargins(16, 10, 16, 10)
         self.status_label = QLabel("")
         self.status_label.setObjectName("hintLabel")
-        layout.addWidget(self.status_label)
+        f_row.addWidget(self.status_label)
+        f_row.addStretch()
+        card_v.addWidget(footer)
+
+        layout.addWidget(card, 1)
+
+    @staticmethod
+    def _align_for_col(_book: dict, col: int):
+        if col == 4:
+            return Qt.AlignCenter
+        if col == 5:
+            return Qt.AlignRight | Qt.AlignVCenter
+        return Qt.AlignLeft | Qt.AlignVCenter
+
+    @staticmethod
+    def _font_for_col(_book: dict, col: int):
+        if col == 1:
+            f = QFont()
+            f.setWeight(QFont.DemiBold)
+            return f
+        return None
 
     # -- Data --------------------------------------------------------------
     def _current_filters(self):
-        status_map = {"Active": "ACTIVE", "Inactive": "INACTIVE"}
+        status_map = {"Status: Active": "ACTIVE", "Status: Inactive": "INACTIVE"}
         status = status_map.get(self.status_filter.currentText())
-        avail_text = self.avail_filter.currentText()
-        availability = {"In Stock": "available", "Issued": "issued"}.get(avail_text)
+        avail_map = {"Stock: In Stock": "available", "Stock: Issued": "issued"}
+        availability = avail_map.get(self.avail_filter.currentText())
         return self.search_input.text(), status, availability
 
     def refresh(self):
@@ -261,26 +336,30 @@ class BooksPage(QWidget):
         except ServiceError as exc:
             theme.show_error(self, str(exc))
             return
-        # shortcut: tables cap at MAX_TABLE_ROWS to stay responsive, replace
-        # with a model/view if browsing all rows at once is needed.
         has_more = len(books) > config.MAX_TABLE_ROWS
         shown = books[:config.MAX_TABLE_ROWS]
         self._populate(shown)
+        total_copies = sum(int(b.get("total_quantity") or 0) for b in shown)
         if not books:
+            self.showing_label.setText("0 titles")
             self.status_label.setText(
                 "No books found. Click \"Add Book\" to add your first library book."
             )
         elif has_more:
+            self.showing_label.setText(f"{len(shown)}+ titles")
             self.status_label.setText(
                 f"Showing first {len(shown)}+ book(s). Refine your search."
             )
         else:
-            self.status_label.setText(f"{len(shown)} book(s) shown.")
+            self.showing_label.setText(f"Showing {len(shown)} titles")
+            self.status_label.setText(
+                f"{len(shown)} book(s) shown · {total_copies} total copies"
+            )
 
     @staticmethod
     def _sort_key(book: dict, col: int):
         if col == 0:
-            return int(book.get("id") or 0)
+            return (book.get("stock_no") or str(book.get("id") or "")).lower()
         if col == 1:
             return (book.get("title") or "").lower()
         if col == 2:
@@ -288,12 +367,8 @@ class BooksPage(QWidget):
         if col == 3:
             return (book.get("category") or "").lower()
         if col == 4:
-            return int(book.get("total_quantity") or 0)
-        if col == 5:
             return int(book.get("available_quantity") or 0)
-        if col == 6:
-            return (book.get("stock_no") or "").lower()
-        if col == 7:
+        if col == 5:
             return float(book.get("price") or 0.0)
         return 0
 
